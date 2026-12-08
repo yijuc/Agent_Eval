@@ -1,0 +1,81 @@
+# GPU architectures and devices. Peak numbers are dense (no structured sparsity).
+archs:
+  - id: gfx942
+    family: CDNA3
+    fp8_format: e4m3fnuz
+    mx_scaled_mfma: false
+    native_matrix_dtypes: [fp64, fp32, tf32, bf16, fp16, fp8_e4m3fnuz, fp8_e5m2fnuz, int8]
+    notes: >-
+      No FP4/FP6 matrix instructions and no hardware E8M0 block scaling. MXFP4 weights run only
+      through kernels that dequantize to FP8 or BF16 before the MFMA (the a16w4 / a8w4 FlyDSL
+      paths). FP8 is the FNUZ variant: an OCP e4m3fn checkpoint is converted at load (values
+      halve their exponent bias), which sglang does on the fly.
+    sources:
+      - {id: amd-cdna3, kind: vendor, ref: "https://www.amd.com/en/products/accelerators/instinct/mi300/mi325x.html", date: "2026-12-08"}
+      - {id: kernel-report, kind: report, ref: "user store reports/dsv41_mi308x_vs_mi355x_kernels.md, section 3 and conclusion", date: "2026-11-18"}
+    updated: "2026-12-08"
+
+  - id: gfx950
+    family: CDNA4
+    fp8_format: e4m3fn
+    mx_scaled_mfma: true
+    native_matrix_dtypes: [fp64, fp32, bf16, fp16, fp8_e4m3fn, fp8_e5m2, mxfp8, mxfp6, mxfp4, int8]
+    notes: >-
+      MX scaled MFMA applies E8M0 block scales in hardware, so MXFP4 x MXFP8 (A8W4) and
+      MXFP4 x MXFP4 (A4W4) GEMMs run natively. OCP FP8 (e4m3fn) is native.
+    sources:
+      - {id: amd-cdna4, kind: vendor, ref: "https://www.amd.com/en/products/accelerators/instinct/mi350/mi355x.html", date: "2026-12-08"}
+    updated: "2026-12-08"
+
+devices:
+  - id: mi300x
+    name: AMD Instinct MI300X
+    arch: gfx942
+    cu: 304
+    hbm_gb: 192
+    hbm_tbps: 5.3
+    peak_dense_tflops: {bf16: 1307.4, fp8: 2614.9}
+    confidence: high
+    sources:
+      - {id: amd-mi300x, kind: vendor, ref: "https://www.amd.com/en/products/accelerators/instinct/mi300/mi300x.html", date: "2026-12-08"}
+    updated: "2026-12-08"
+
+  - id: mi325x
+    name: AMD Instinct MI325X
+    arch: gfx942
+    cu: 304
+    hbm_gb: 256
+    hbm_tbps: 6.0
+    peak_dense_tflops: {bf16: 1307.4, fp8: 2614.9}
+    confidence: high
+    sources:
+      - {id: amd-mi325x, kind: vendor, ref: "https://www.amd.com/en/products/accelerators/instinct/mi300/mi325x.html", date: "2026-12-08"}
+    updated: "2026-12-08"
+
+  - id: mi308x
+    name: AMD Instinct MI308X
+    arch: gfx942
+    cu: 80
+    hbm_gb: 192
+    hbm_tbps: 5.3
+    peak_dense_tflops: {bf16: 344.1, fp8: 688.1}
+    confidence: low
+    notes: >-
+      AMD publishes no datasheet. Peak compute is the MI300X rate scaled by CU count (80 / 304)
+      at the same 2100 MHz clock, so treat it as an upper bound. aiter tuned tables mark this
+      part as cu_num 80. Memory size and bandwidth match MI300X.
+    sources:
+      - {id: mi308x-derived, kind: derived, ref: "MI300X vendor numbers x 80/304; cu_num 80 rows in aiter/configs/*.csv", date: "2026-12-08"}
+    updated: "2026-12-08"
+
+  - id: mi355x
+    name: AMD Instinct MI355X
+    arch: gfx950
+    cu: 256
+    hbm_gb: 288
+    hbm_tbps: 8.0
+    peak_dense_tflops: {bf16: 2500, fp8: 5000, mxfp8: 5000, mxfp4: 10100}
+    confidence: high
+    sources:
+      - {id: amd-mi355x, kind: vendor, ref: "https://www.amd.com/en/products/accelerators/instinct/mi350/mi355x.html", date: "2026-12-08"}
+    updated: "2026-12-08"
