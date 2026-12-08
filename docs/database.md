@@ -91,3 +91,8 @@ performance:
 
 Shortcuts: a top-level `gsm8k: 91.2` (percent is converted), `tpot_ms`, `ttft_ms` or
 `throughput`; a file may also hold `results: [ ... ]` with several entries.
+
+Checkpoint comparison reports in the same directory (the JSON that `compare_vs_reference.py --out`
+writes: `ref`, `cand`, `summary`, `tensors`) are summarized in each result's notes, for example
+"main layers 23/23 weights and 23/23 scales bit-exact". A comparison alone is evidence for a
+result, not a result, so a directory with only comparison reports is refused.
