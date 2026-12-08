@@ -40,8 +40,8 @@ def load(path: Path | str) -> Any:
     return loads(Path(path).read_text(encoding="utf-8"))
 
 
-def dumps(data: Any) -> str:
-    return yaml.dump(data, Dumper=_Dumper, sort_keys=False, allow_unicode=True, width=100)
+def dumps(data: Any, width: int = 100) -> str:
+    return yaml.dump(data, Dumper=_Dumper, sort_keys=False, allow_unicode=True, width=width)
 
 
 def write(path: Path | str, data: Any, header: str = "") -> None:
