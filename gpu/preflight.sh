@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Check the GPU host before a job runs: tools, image, idle GPUs, paths and disk space.
+# Check the GPU host before a job runs: tools, image, idle GPUs, paths, disk space, and that the
+# container can write the cache directories under WORK_DIR.
 #
 #   MODEL_PATH=... OUTPUT_PATH=... NEED_BYTES=... GPUS_NEEDED=1 IMAGE=... MOUNT=... ./preflight.sh
 #
@@ -28,6 +29,16 @@ free_gb="$(aq_need_space "$(dirname "$OUTPUT_PATH")" "$(( ${NEED_BYTES:-0} * 11 
 for var in TMPDIR TORCH_EXTENSIONS_DIR TRITON_CACHE_DIR; do
   [ -n "${!var:-}" ] || aq_warn "$var is not set: caches go to the container's default location"
 done
+work=""
+if [ -n "${WORK_DIR:-}" ]; then
+  work="$WORK_DIR ($(aq_need_space "$WORK_DIR" 0) GB free)"
+  # The container can run as another user than this shell (root squash on NFS), so write from inside it.
+  probe="$(aq_docker "" sh -c 'for d in "$TMPDIR" "$TORCH_EXTENSIONS_DIR" "$TRITON_CACHE_DIR"; do
+    [ -n "$d" ] || continue
+    f="$d/.aq-probe.$$"
+    { mkdir -p "$d" && : > "$f" && mv -f "$f" "$f.moved" && rm -f "$f.moved"; } 2>/dev/null || { echo "$d"; exit 1; }
+  done')" || aq_die "the container cannot write ${probe:-the cache directories}; pass another --work-dir to generate or set WORK_DIR"
+fi
 gpus="${GPUS:-$(aq_pick_gpus "${GPUS_NEEDED:-1}")}"
 versions=""
 case "${PIPELINE:-}" in
@@ -43,3 +54,4 @@ echo "  image      : $IMAGE${versions:+ ($versions)}"
 echo "  gpus       : $gpus"
 echo "  model      : ${MODEL_PATH:-}"
 echo "  output     : $OUTPUT_PATH (${free_gb} GB free, need $(( ${NEED_BYTES:-0} / 1000000000 )) GB)"
+[ -z "$work" ] || echo "  work dir   : $work"

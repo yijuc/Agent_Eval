@@ -13,7 +13,7 @@ reference between records, and runs in CI.
 | `workload` | `db/workloads.yml` | A named benchmark workload, so results can say `workload: 2c-request` |
 | `scheme` | `db/schemes.yml` | A quantization scheme: weight and activation dtype and granularity, bits per weight including scales, the Quark scheme that writes it, what loads it in sglang |
 | `kernel` | `db/kernels/<id>.yml` | The kernel path for one (arch, op, scheme): library, entry points, `upstream`, `fork`, `open_pr` or `unsupported`, when it is selected, tuned tables |
-| `model` | `db/models/<id>.yml` | A model architecture: layer groups with patterns and parameter counts, source format, special ops |
+| `model` | `db/models/<id>.yml` | A model architecture: layer groups with patterns and parameter counts, source format, special ops, and the server flags known to work per device and TP size (`serving`) |
 | `result` | `db/results/<id>.yml` | A quantized checkpoint on one architecture: scheme per layer group, kernels used, software, accuracy and performance metrics |
 
 Kinds stored one record per file (`kernel`, `model`, `result`) are the ones proposals change;
@@ -48,6 +48,17 @@ marks `preferred` when a result becomes the recommendation.
 `db kernels --arch <arch> [--op <op>] [--scheme <scheme>]` lists kernel paths; the recommendation
 rules use the best status per (arch, op, scheme): upstream, then fork, then open PR, then
 unsupported.
+
+## Server flags
+
+A model's `serving` entries hold sglang flags for one device list and TP size, a confidence, and
+the source they came from. `generate` writes them into the job's `env.sh`, one set per TP size,
+then the plan's KV cache flag, then `--sglang-args`; a later flag replaces the same flag before
+it. Entries leave out what the job passes itself (`--model-path`, `--tp`, `--port`, `--host`,
+`--trust-remote-code`) and `--kv-cache-dtype`, which follows the plan; `kv_cache_dtype` records
+what the server picks when no flag is given. `db check` refuses those flags and a second entry
+for the same device and TP size. A job whose model has no entry for its device and TP size gets
+a warning and only the plan's flags.
 
 ## Changing the database
 

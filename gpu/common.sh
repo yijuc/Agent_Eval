@@ -40,6 +40,24 @@ aq_pick_gpus() {
 
 aq_need_absent() { [ ! -e "$1" ] || aq_die "$1 exists; refusing to overwrite"; }
 
+# aq_work_dir DIR...: print the first DIR that can be created, entered and written (a probe file is
+# created, renamed and removed). Empty arguments are skipped. Returns 1 when none works.
+aq_work_dir() {
+  local dir probe
+  for dir in "$@"; do
+    [ -n "$dir" ] || continue
+    mkdir -p "$dir" 2>/dev/null && [ -d "$dir" ] && [ -w "$dir" ] && [ -x "$dir" ] || continue
+    probe="$dir/.aq-probe.$$"
+    if { : > "$probe" && mv -f "$probe" "$probe.moved" && rm -f "$probe.moved"; } 2>/dev/null; then
+      echo "$dir"
+      return 0
+    fi
+    rm -f "$probe" "$probe.moved" 2>/dev/null
+  done
+  echo "error: no writable work directory among: $*" >&2
+  return 1
+}
+
 # aq_need_space DIR BYTES: the filesystem holding DIR has at least BYTES free.
 aq_need_space() {
   local dir="$1" bytes="$2" probe="$1"
@@ -51,6 +69,7 @@ aq_need_space() {
 }
 
 # aq_docker GPUS CMD...: run CMD in $IMAGE with the ROCm devices, the mount and the cache dirs.
+# WORK_DIR is mounted too when it is outside MOUNT, so the caches under it reach the container.
 # AQ_DOCKER_DETACH=1 keeps the container (named AQ_DOCKER_NAME) after it exits so its log survives.
 aq_docker() {
   local gpus="$1"; shift
@@ -59,6 +78,10 @@ aq_docker() {
   [ -n "${AQ_DOCKER_DETACH:-}" ] && mode=(-d)
   local extra=()
   [ -n "${AQ_DOCKER_ENV:-}" ] && read -r -a extra <<< "$AQ_DOCKER_ENV"
+  case "${WORK_DIR:-}" in
+    ""|"${MOUNT:-}"|"${MOUNT:-}"/*) ;;
+    *) extra+=(-v "$WORK_DIR":"$WORK_DIR") ;;
+  esac
   docker run "${mode[@]}" ${AQ_DOCKER_NAME:+--name "$AQ_DOCKER_NAME"} --network host \
     --device /dev/kfd --device /dev/dri --group-add video --ipc=host --shm-size 32g \
     --security-opt seccomp=unconfined \
