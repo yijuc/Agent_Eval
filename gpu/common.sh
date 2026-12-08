@@ -1,0 +1,70 @@
+# Shared helpers for the GPU-host scripts. Source it; do not run it.
+# Nothing here stores credentials: HF_TOKEN is passed to containers by name only.
+
+aq_die() { echo "error: $*" >&2; exit 1; }
+aq_warn() { echo "warning: $*" >&2; }
+
+# Idle GPU ids (use 0% and VRAM <= 5%), highest first, one per line.
+aq_idle_gpus() {
+  rocm-smi --showuse --showmemuse --json 2>/dev/null | python3 -c '
+import json, re, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit()
+def num(info, keys):
+    for k, v in info.items():
+        if any(s in k for s in keys):
+            m = re.search(r"[-+]?\d+", str(v))
+            return int(m.group()) if m else 999
+    return 999
+idle = []
+for card, info in data.items():
+    m = re.search(r"\d+", card)
+    if m and num(info, ["GPU use"]) == 0 and num(info, ["VRAM", "Memory Allocated"]) <= 5:
+        idle.append(int(m.group()))
+for gid in sorted(idle, reverse=True):
+    print(gid)
+'
+}
+
+# Comma-separated list of N idle GPUs, or fail.
+aq_pick_gpus() {
+  local n="$1" ids
+  ids="$(aq_idle_gpus | head -n "$n" | sort -n | paste -sd, -)"
+  local got
+  got="$(echo "$ids" | tr ',' '\n' | grep -c . || true)"
+  [ "$got" -ge "$n" ] || aq_die "need $n idle GPU(s), found $got (${ids:-none}); set GPUS to choose them yourself"
+  echo "$ids"
+}
+
+aq_need_absent() { [ ! -e "$1" ] || aq_die "$1 exists; refusing to overwrite"; }
+
+# aq_need_space DIR BYTES: the filesystem holding DIR has at least BYTES free.
+aq_need_space() {
+  local dir="$1" bytes="$2" probe="$1"
+  while [ ! -d "$probe" ]; do probe="$(dirname "$probe")"; done
+  local free
+  free="$(df -PB1 "$probe" | awk 'NR==2 {print $4}')"
+  [ "$free" -ge "$bytes" ] || aq_die "$probe has $((free / 1000000000)) GB free; need $((bytes / 1000000000)) GB"
+  echo "$((free / 1000000000))"
+}
+
+# aq_docker GPUS CMD...: run CMD in $IMAGE with the ROCm devices, the mount and the cache dirs.
+# AQ_DOCKER_DETACH=1 keeps the container (named AQ_DOCKER_NAME) after it exits so its log survives.
+aq_docker() {
+  local gpus="$1"; shift
+  [ -n "${IMAGE:-}" ] || aq_die "set IMAGE to a ROCm docker image"
+  local mode=(--rm)
+  [ -n "${AQ_DOCKER_DETACH:-}" ] && mode=(-d)
+  local extra=()
+  [ -n "${AQ_DOCKER_ENV:-}" ] && read -r -a extra <<< "$AQ_DOCKER_ENV"
+  docker run "${mode[@]}" ${AQ_DOCKER_NAME:+--name "$AQ_DOCKER_NAME"} --network host \
+    --device /dev/kfd --device /dev/dri --group-add video --ipc=host --shm-size 32g \
+    --security-opt seccomp=unconfined \
+    -e HIP_VISIBLE_DEVICES="$gpus" -e HF_TOKEN -e HF_HOME \
+    -e TMPDIR -e TORCH_EXTENSIONS_DIR -e TRITON_CACHE_DIR \
+    "${extra[@]}" \
+    -v "${MOUNT:?set MOUNT}":"$MOUNT" -w "${AQ_REPO:-$PWD}" \
+    "$IMAGE" "$@"
+}

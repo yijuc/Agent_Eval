@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Check the GPU host before a job runs: tools, image, idle GPUs, paths and disk space.
+#
+#   MODEL_PATH=... OUTPUT_PATH=... NEED_BYTES=... GPUS_NEEDED=1 IMAGE=... MOUNT=... ./preflight.sh
+#
+# Exits 1 on the first blocking problem. Prints what it found otherwise.
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=common.sh
+. "$HERE/common.sh"
+
+for tool in docker rocm-smi python3 df; do
+  command -v "$tool" >/dev/null || aq_die "$tool is not installed"
+done
+[ -n "${IMAGE:-}" ] || aq_die "set IMAGE"
+docker image inspect "$IMAGE" >/dev/null 2>&1 || aq_die "image $IMAGE is not on this host (docker pull it first)"
+[ -n "${MOUNT:-}" ] || aq_die "set MOUNT to the host directory the container sees"
+
+if [ "${PIPELINE:-}" != existing ]; then
+  [ -f "${MODEL_PATH:?set MODEL_PATH}/config.json" ] || aq_die "$MODEL_PATH has no config.json"
+fi
+aq_need_absent "${OUTPUT_PATH:?set OUTPUT_PATH}"
+for p in "${MODEL_PATH:-}" "$OUTPUT_PATH" "${REFERENCE_PATH:-}" "${AQ_REPO:-$PWD}"; do
+  [ -z "$p" ] && continue
+  case "$p" in "$MOUNT"/*) ;; *) aq_die "$p is outside MOUNT=$MOUNT, so the container cannot see it" ;; esac
+done
+free_gb="$(aq_need_space "$(dirname "$OUTPUT_PATH")" "$(( ${NEED_BYTES:-0} * 11 / 10 ))")"
+for var in TMPDIR TORCH_EXTENSIONS_DIR TRITON_CACHE_DIR; do
+  [ -n "${!var:-}" ] || aq_warn "$var is not set: caches go to the container's default location"
+done
+gpus="${GPUS:-$(aq_pick_gpus "${GPUS_NEEDED:-1}")}"
+versions=""
+case "${PIPELINE:-}" in
+  quark_*)
+    # amd-quark has to import with the image's torch (0.11.2 does not on torch 2.12).
+    versions="$(aq_docker "" python3 -c 'import quark, torch; print("amd-quark", quark.__version__, "torch", torch.__version__)' 2>&1)" \
+      || aq_die "amd-quark does not import in $IMAGE: $versions"
+    ;;
+esac
+
+echo "preflight ok"
+echo "  image      : $IMAGE${versions:+ ($versions)}"
+echo "  gpus       : $gpus"
+echo "  model      : ${MODEL_PATH:-}"
+echo "  output     : $OUTPUT_PATH (${free_gb} GB free, need $(( ${NEED_BYTES:-0} / 1000000000 )) GB)"
