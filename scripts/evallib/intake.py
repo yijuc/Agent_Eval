@@ -22,6 +22,7 @@ HF_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 _HEADING_RE = re.compile(r"^###\s+(.+?)\s*$")
 _TICK_RE = re.compile(r"^\s*[-*]\s*\[([ xX])\]\s*(.+?)\s*$")
+_PATH_LINE_RE = re.compile(r"^[ \t]*(source|output)[ \t]*:[ \t]*(/\S+)[ \t]*$", re.I | re.M)
 
 
 def fields(schema: dict) -> list[dict]:
@@ -284,6 +285,11 @@ def request(values: dict[str, Any], database: dbmod.Database) -> dict[str, Any]:
     }
 
 
+def request_paths(text: str | None) -> dict[str, str]:
+    """The ``Source: /path`` and ``Output: /path`` lines of the paths field. Other wording is left to the agent."""
+    return {m.group(1).lower(): m.group(2) for m in _PATH_LINE_RE.finditer(text or "")}
+
+
 def commands(req: dict[str, Any]) -> list[dict[str, Any]]:
     """The agent's next commands for a checked request. ``needs`` names the allowed operation a step requires."""
     q = shlex.quote
@@ -303,7 +309,9 @@ def commands(req: dict[str, Any]) -> list[dict[str, Any]]:
         steps.append({"where": "local", "needs": None, "command": f"{CLI} compat {plan} --analysis {analysis}"})
     if req["action"] != "quantize":
         return steps
-    source, output = f"{MOUNT}/{short}", f"{MOUNT}/{short}-{req['device']}"
+    given = request_paths(req.get("paths"))
+    source = q(given.get("source") or f"{MOUNT}/{short}")
+    output = q(given.get("output") or f"{MOUNT}/{short}-{req['device']}")
     reference = ""
     if "compare" in req["validation"] and req.get("reference"):
         reference = req["reference"]
@@ -325,3 +333,44 @@ def commands(req: dict[str, Any]) -> list[dict[str, Any]]:
 def blocked(req: dict[str, Any], steps: list[dict[str, Any]]) -> list[str]:
     """Steps whose operation is not ticked under Allowed operations."""
     return [s["command"] for s in steps if s["needs"] and s["needs"] not in req["allowed"]]
+
+
+COMMENT_MARKER = "<!-- agent-quant:intake-check -->"
+GUIDE_PATH = "docs/user-guide.md"
+
+
+def _fence(lines: list[str]) -> list[str]:
+    """A text block that no backtick run inside it can close, so issue text shows as typed and mentions nobody."""
+    text = "\n".join(lines)
+    fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", text)), default=0))
+    return [f"{fence}text", text, fence]
+
+
+def comment(problems: list[str], flagged_ops: list[str], plan: list[str] | None,
+            issue: int | None = None, repo: str | None = None) -> str:
+    """The issue comment the intake-check workflow keeps up to date. Text from the issue appears only in code blocks."""
+    out = [COMMENT_MARKER]
+    if problems:
+        out += [f"## Request check: {len(problems)} problem(s)", "",
+                "Edit the issue body to fix them, keeping the `###` headings. The check runs again after each edit.", ""]
+        out += _fence(problems)
+    else:
+        out.append("## Request check: passes")
+    if flagged_ops:
+        out += ["", "Ticked operations that affect other people. The repository owner confirms them before the agent does them:", ""]
+        out += _fence(flagged_ops)
+    if plan:
+        out += ["", "### Next commands", "",
+                "What the agent runs, in order. A step marked [not allowed] needs its operation ticked under Allowed operations.", ""]
+        out += _fence(plan)
+    target = (f"issue #{issue}" + (f" of {repo}" if repo else "")) if issue else "this issue"
+    out += ["", "### What happens next", "",
+            "This check does not start an agent, and nothing runs on a GPU yet. To have the agent work on the request, "
+            "ask it in Cursor or Claude Code, for example:", ""]
+    out += _fence([f"Handle the quantization request in {target}. Follow AGENTS.md and agent/rules.md, "
+                   "reply with the sections of templates/request-reply.md, and stop after the plan."])
+    guide = f"https://github.com/{repo}/blob/HEAD/{GUIDE_PATH}" if repo else GUIDE_PATH
+    out += ["", "When you agree with the plan, tell the agent to go ahead. GPU steps run only on the machine the request "
+                "names, from an agent session that can reach it, and only those whose operation is ticked. "
+                f"The user guide covers each step through the database proposal: {guide}"]
+    return "\n".join(out) + "\n"
