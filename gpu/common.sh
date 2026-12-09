@@ -28,13 +28,27 @@ for gid in sorted(idle, reverse=True):
 '
 }
 
+# aq_need_idle IDS: every GPU in the comma-separated IDS is idle, or stop. A shared host's busy GPU
+# belongs to someone else's job; AQ_ALLOW_BUSY_GPUS=1 skips the check.
+aq_need_idle() {
+  [ -z "${AQ_ALLOW_BUSY_GPUS:-}" ] || return 0
+  local idle gpu
+  idle=",$(aq_idle_gpus | paste -sd, -),"
+  for gpu in ${1//,/ }; do
+    case "$idle" in
+      *",$gpu,"*) ;;
+      *) aq_die "GPU $gpu is not idle (use above 0% or VRAM above 5%); choose idle GPUs from rocm-smi --showuse --showmemuse" ;;
+    esac
+  done
+}
+
 # Comma-separated list of N idle GPUs, or fail.
 aq_pick_gpus() {
   local n="$1" ids
   ids="$(aq_idle_gpus | head -n "$n" | sort -n | paste -sd, -)"
   local got
   got="$(echo "$ids" | tr ',' '\n' | grep -c . || true)"
-  [ "$got" -ge "$n" ] || aq_die "need $n idle GPU(s), found $got (${ids:-none}); set GPUS to choose them yourself"
+  [ "$got" -ge "$n" ] || aq_die "need $n idle GPU(s), found $got (${ids:-none}); wait until enough GPUs are idle"
   echo "$ids"
 }
 

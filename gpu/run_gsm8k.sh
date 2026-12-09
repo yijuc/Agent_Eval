@@ -19,6 +19,12 @@ PARALLEL="${PARALLEL:-128}"
 MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-512}"
 SERVER_TIMEOUT="${SERVER_TIMEOUT:-3600}"
 mkdir -p "$RESULTS_DIR"
+# The server shares the host network: a server already on PORT would pass the health check below and
+# get the questions. Checked before the trap is set, so that refusing never removes a running eval.
+if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then
+  aq_die "port $PORT is already in use on this host; set PORT to a free port"
+fi
+[ -z "${GPUS:-}" ] || aq_need_idle "$GPUS"
 gpus="${GPUS:-$(aq_pick_gpus "$TP")}"
 name="aq-gsm8k-$PORT"
 

@@ -16,6 +16,7 @@ done
 [ -n "${IMAGE:-}" ] || aq_die "set IMAGE"
 docker image inspect "$IMAGE" >/dev/null 2>&1 || aq_die "image $IMAGE is not on this host (docker pull it first)"
 [ -n "${MOUNT:-}" ] || aq_die "set MOUNT to the host directory the container sees"
+[ -z "${GPUS:-}" ] || aq_need_idle "$GPUS"
 
 if [ "${PIPELINE:-}" != existing ]; then
   [ -f "${MODEL_PATH:?set MODEL_PATH}/config.json" ] || aq_die "$MODEL_PATH has no config.json"
