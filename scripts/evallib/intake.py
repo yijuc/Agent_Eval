@@ -275,13 +275,17 @@ def flagged(values: dict[str, Any], schema: dict) -> list[str]:
 
 
 def request(values: dict[str, Any], database: dbmod.Database) -> dict[str, Any]:
+    """The checked values the commands use. ``image``, ``work_dir``, ``port``, ``by`` and ``note`` are not request
+    fields: a run started from a comment sets them from intake/launch.yml."""
     device = database.require("device", values["device"])
     return {
         "model": values["model"], "revision": values.get("revision"), "device": device["id"], "arch": device["arch"],
         "tp": int(values["tp"]) if values.get("tp") else None, "objective": values["objective"], "action": values["action"],
-        "preferences": values.get("preferences"), "acceptance": values["acceptance"], "validation": values.get("validation") or [],
-        "reference": values.get("reference"), "machine": values.get("machine"), "paths": values.get("paths"),
-        "images": values.get("images"), "allowed": values.get("allowed_ops") or [], "notes": values.get("notes"),
+        "pipeline": values.get("pipeline"), "preferences": values.get("preferences"), "acceptance": values.get("acceptance"),
+        "validation": values.get("validation") or [], "reference": values.get("reference"), "machine": values.get("machine"),
+        "gpus": values.get("gpus"), "paths": values.get("paths"), "images": values.get("images"),
+        "allowed": values.get("allowed_ops") or [], "notes": values.get("notes"),
+        "image": None, "work_dir": None, "port": None, "by": None, "note": None,
     }
 
 
@@ -297,14 +301,20 @@ def commands(req: dict[str, Any]) -> list[dict[str, Any]]:
     short = req["model"].split("/")[-1]
     hub, analysis, plan = f"run/hub/{name}.json", f"run/analysis/{name}.json", f"run/plans/{name}-{req['device']}.yml"
     revision = f" --revision {q(req['revision'])}" if req.get("revision") else ""
-    tp = f" --tp {req['tp']}" if req.get("tp") else ""
+    # Without a TP, generate falls back to TP 8; listed GPUs bound what the job may use.
+    tp_size = req.get("tp") or (len(req["gpus"].split(",")) if req.get("gpus") else None)
+    tp = f" --tp {tp_size}" if tp_size else ""
     steps = [
         {"where": "local", "needs": None, "command": f"{CLI} hf search {q(req['model'])} --arch {req['arch']} --layout 3 --out {hub}"},
         {"where": "local", "needs": None, "command": f"{CLI} analyze --model {q(req['model'])}{revision} --out {analysis}"},
         {"where": "local", "needs": None, "command": f"{CLI} recommend --analysis {analysis} --arch {req['arch']} "
                                                      f"--device {req['device']}{tp} --objective {req['objective']} --hub {hub} --out {plan}"},
-        {"where": "local", "needs": None, "command": f"{CLI} estimate {plan} --analysis {analysis}"},
     ]
+    if req.get("pipeline"):
+        steps.append({"where": "local", "needs": None,
+                      "command": f"{CLI} plan set-pipeline {plan} --kind {req['pipeline']} --by {q(req.get('by') or 'the request')} "
+                                 f"--note {q(req.get('note') or 'the Pipeline field of the request')}"})
+    steps.append({"where": "local", "needs": None, "command": f"{CLI} estimate {plan} --analysis {analysis}"})
     if "compat" in req["validation"]:
         steps.append({"where": "local", "needs": None, "command": f"{CLI} compat {plan} --analysis {analysis}"})
     if req["action"] != "quantize":
@@ -321,11 +331,15 @@ def commands(req: dict[str, Any]) -> list[dict[str, Any]]:
             reference = local
     steps.append({"where": "host", "needs": "download", "command": f"hf download {q(req['model'])}{revision} --local-dir {source}"})
     job = f"run/{name}-{req['device']}"
-    ref_flag = f" --reference {q(reference)}" if reference else ""
+    flags = (f" --reference {q(reference)}" if reference else "") + (f" --image {q(req['image'])}" if req.get("image") else "") \
+        + (f" --work-dir {q(req['work_dir'])}" if req.get("work_dir") else "")
     steps.append({"where": "local", "needs": None, "command": f"{CLI} generate {plan} --analysis {analysis} --model-path {source} "
-                                                              f"--output-path {output} --job-dir {job}{ref_flag}"})
-    host = ["preflight", "quantize", "check"] + (["compare"] if reference else []) + (["eval"] if "gsm8k" in req["validation"] else [])
-    steps += [{"where": "host", "needs": "run", "command": f"./run.sh {step}"} for step in host]
+                                                              f"--output-path {output} --job-dir {job}{flags}"})
+    host = ["preflight"] + (["min"] if req.get("pipeline") in ("ptpc_convert", "quark_file2file") else []) + ["quantize", "check"] \
+        + (["compare"] if reference else []) + (["eval"] if "gsm8k" in req["validation"] else [])
+    gpus = f"GPUS={req['gpus']} " if req.get("gpus") else ""
+    port = f"PORT={int(req['port'])} " if req.get("port") else ""
+    steps += [{"where": "host", "needs": "run", "command": f"{gpus}{port if step == 'eval' else ''}./run.sh {step}"} for step in host]
     steps.append({"where": "local", "needs": None, "command": f"{CLI} record {job}"})
     return steps
 
@@ -337,6 +351,9 @@ def blocked(req: dict[str, Any], steps: list[dict[str, Any]]) -> list[str]:
 
 COMMENT_MARKER = "<!-- agent-quant:intake-check -->"
 GUIDE_PATH = "docs/user-guide.md"
+LAUNCH_DOC = "docs/launching-agent.md"
+OWNERS_PATH = "intake/owners.yml"
+LAUNCH_PATH = "intake/launch.yml"
 
 
 def _fence(lines: list[str]) -> list[str]:
@@ -347,8 +364,9 @@ def _fence(lines: list[str]) -> list[str]:
 
 
 def comment(problems: list[str], flagged_ops: list[str], plan: list[str] | None,
-            issue: int | None = None, repo: str | None = None) -> str:
-    """The issue comment the intake-check workflow keeps up to date. Text from the issue appears only in code blocks."""
+            issue: int | None = None, repo: str | None = None, launch: list[str] | None = None) -> str:
+    """The issue comment the intake-check workflow keeps up to date. Text from the issue appears only in code blocks;
+    ``launch`` is fixed text about the launch whitelist."""
     out = [COMMENT_MARKER]
     if problems:
         out += [f"## Request check: {len(problems)} problem(s)", "",
@@ -364,12 +382,15 @@ def comment(problems: list[str], flagged_ops: list[str], plan: list[str] | None,
                 "What the agent runs, in order. A step marked [not allowed] needs its operation ticked under Allowed operations.", ""]
         out += _fence(plan)
     target = (f"issue #{issue}" + (f" of {repo}" if repo else "")) if issue else "this issue"
+    guide, launch_doc = (f"https://github.com/{repo}/blob/HEAD/{p}" if repo else p for p in (GUIDE_PATH, LAUNCH_DOC))
     out += ["", "### What happens next", "",
-            "This check does not start an agent, and nothing runs on a GPU yet. To have the agent work on the request, "
-            "ask it in Cursor or Claude Code, for example:", ""]
+            "This check does not start an agent, and nothing runs on a GPU yet. Once a Cursor Automation watches this "
+            f"repository (none does yet), an owner listed in {OWNERS_PATH} starts a run with the start comment described "
+            f"in {launch_doc}. Until then, ask an agent in Cursor or Claude Code, for example:", ""]
     out += _fence([f"Handle the quantization request in {target}. Follow AGENTS.md and agent/rules.md, "
                    "reply with the sections of templates/request-reply.md, and stop after the plan."])
-    guide = f"https://github.com/{repo}/blob/HEAD/{GUIDE_PATH}" if repo else GUIDE_PATH
+    if launch:
+        out += [""] + launch
     out += ["", "When you agree with the plan, tell the agent to go ahead. GPU steps run only on the machine the request "
                 "names, from an agent session that can reach it, and only those whose operation is ticked. "
                 f"The user guide covers each step through the database proposal: {guide}"]

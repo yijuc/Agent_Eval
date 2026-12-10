@@ -1,0 +1,404 @@
+"""The launch check: whether a start comment on a request issue starts a run, waits for the approver, or starts
+nothing, and the guard that every comment a run posts goes through. See docs/launching-agent.md.
+
+The check decides from the record GitHub keeps: who wrote each comment, who last edited it, and when the issue body
+was last edited. No text from the issue reaches the comments it writes, which hold only fixed sentences, field
+labels and values that matched the whitelist exactly.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import string
+import subprocess
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from . import db as dbmod
+from . import intake, yamlio
+from .common import REPO_ROOT, QuantError
+
+START_KEYWORD = "/run-quant"
+# Words that start an agent when a comment contains them; no comment a run posts may contain one.
+TRIGGER_WORDS = (START_KEYWORD, "@cursor", "@codex", "@claude")
+ANSWER_TAG = "agent-quant:launch"
+ANSWER_RE = re.compile(r"<!-- agent-quant:launch answered=(\d+) -->")
+LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
+REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
+RUN_URL_RE = re.compile(r"https://cursor\.com/agents/[A-Za-z0-9_-]+")
+PLACEHOLDERS = {"model", "device", "pipeline", "issue"}
+FREE_TEXT = ("revision", "preferences", "acceptance", "reference", "paths", "images", "notes")
+MAX_COMMENT = 60000
+
+QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      number state body createdAt lastEditedAt
+      comments(last: 100) {
+        nodes { databaseId body createdAt author { __typename login } editor { __typename login } }
+      }
+    }
+  }
+}
+"""
+
+Runner = Callable[..., subprocess.CompletedProcess]
+
+
+def load_owners(root: Path = REPO_ROOT) -> list[str]:
+    data = yamlio.load(root / intake.OWNERS_PATH) or {}
+    owners = data.get("owners")
+    if not isinstance(owners, list) or not owners or not all(isinstance(o, str) and LOGIN_RE.fullmatch(o) for o in owners):
+        raise QuantError(f"{intake.OWNERS_PATH}: owners must be a non-empty list of GitHub logins; a bot cannot be an owner")
+    if data.get("trusted_reporters"):
+        raise QuantError(f"{intake.OWNERS_PATH}: trusted_reporters must stay empty: nothing starts a run without an "
+                         "owner's start comment")
+    return owners
+
+
+def _template_problems(name: str, template: Any) -> list[str]:
+    if not isinstance(template, str) or not template.startswith("/") or any(c.isspace() for c in template):
+        return [f"{name} must be an absolute path without whitespace"]
+    try:
+        used = {field for _, field, _, _ in string.Formatter().parse(template) if field is not None}
+    except ValueError:
+        return [f"{name} has an unbalanced brace"]
+    return [f"{name} may use only {{{'}, {'.join(sorted(PLACEHOLDERS))}}}"] if used - PLACEHOLDERS else []
+
+
+def load_settings(schema: dict, root: Path = REPO_ROOT) -> dict:
+    """intake/launch.yml, checked against the form: every whitelisted value must be one the form can produce."""
+    data = yamlio.load(root / intake.LAUNCH_PATH) or {}
+    specs = {f["id"]: f for f in intake.fields(schema)}
+    problems: list[str] = []
+    if not isinstance(data.get("approver"), str) or not LOGIN_RE.fullmatch(data["approver"]):
+        problems.append("approver must be one name of letters, digits and hyphens")
+    whitelist = data.get("whitelist") if isinstance(data.get("whitelist"), dict) else {}
+    for key, field in (("devices", "device"), ("pipelines", "pipeline"), ("objectives", "objective"), ("actions", "action"),
+                       ("validation", "validation"), ("allowed_ops", "allowed_ops")):
+        allowed = intake.option_values(specs[field])
+        got = whitelist.get(key)
+        if not isinstance(got, list) or not all(v in allowed for v in got):
+            problems.append(f"whitelist.{key} must list values of the {specs[field]['label']} field: {', '.join(allowed)}")
+    ops = specs["allowed_ops"]
+    flagged = {intake.option_values(ops)[ops["options"].index(o)] for o in ops.get("flagged_options", [])}
+    if flagged & set(whitelist.get("allowed_ops") or []):
+        problems.append("whitelist.allowed_ops cannot hold an operation the form flags")
+    models = whitelist.get("models")
+    if not isinstance(models, list) or not all(isinstance(m, str) and intake.HF_ID_RE.fullmatch(m) for m in models):
+        problems.append("whitelist.models must list HuggingFace ids")
+    gpus = whitelist.get("gpus")
+    if not isinstance(gpus, list) or not all(isinstance(g, int) and not isinstance(g, bool) and 0 <= g <= 7 for g in gpus):
+        problems.append("whitelist.gpus must list GPU indices from 0 to 7")
+    machines = data.get("machines") if isinstance(data.get("machines"), dict) else {}
+    names = whitelist.get("machines")
+    if not isinstance(names, list) or not all(isinstance(m, str) and re.fullmatch(specs["machine"]["pattern"], m) for m in names):
+        problems.append("whitelist.machines must list SSH aliases")
+        names = []
+    for name in names:
+        machine = machines.get(name)
+        if not isinstance(machine, dict):
+            problems.append(f"machines.{name} is missing")
+            continue
+        if not isinstance(machine.get("image"), str) or not machine["image"] or any(c.isspace() for c in machine["image"]):
+            problems.append(f"machines.{name}.image must be one image name")
+        for key in ("source", "output", "work_dir"):
+            problems += _template_problems(f"machines.{name}.{key}", machine.get(key))
+        port = machine.get("port")
+        if not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535:
+            problems.append(f"machines.{name}.port must be a port number from 1024 to 65535")
+    if problems:
+        raise QuantError(f"{intake.LAUNCH_PATH}: " + "; ".join(problems))
+    return data
+
+
+def _actor(node: Any) -> tuple[str, bool]:
+    """(login, whether it is a bot). GraphQL gives a bot's login without the "[bot]" that GitHub shows."""
+    if not isinstance(node, dict) or not isinstance(node.get("login"), str):
+        return "", False
+    login = node["login"]
+    bot = node.get("__typename") == "Bot" or login.endswith("[bot]")
+    return (f"{login}[bot]" if bot and not login.endswith("[bot]") else login), bot
+
+
+def _comment_id(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, str)) or not str(value).isdigit():
+        raise QuantError(f"the issue record has a comment without a numeric id: {value!r}")
+    return int(value)
+
+
+def facts_from_graphql(issue: dict) -> dict:
+    comments = []
+    for node in (issue.get("comments") or {}).get("nodes") or []:
+        author, bot = _actor(node.get("author"))
+        editor, _ = _actor(node.get("editor"))
+        comments.append({"id": _comment_id(node.get("databaseId")), "author": author, "bot": bot, "editor": editor,
+                         "at": node.get("createdAt") or "", "body": node.get("body") or ""})
+    return {"number": issue.get("number"), "state": str(issue.get("state") or "").lower(), "body": issue.get("body") or "",
+            "created_at": issue.get("createdAt") or "", "edited_at": issue.get("lastEditedAt") or "", "comments": comments}
+
+
+def load_facts(path: Path) -> dict:
+    """An issue's record from a file: the issue node of the GraphQL query, the whole response, or facts as
+    ``facts_from_graphql`` returns them."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(data, dict) and isinstance(data.get("data"), dict):
+        data = ((data["data"].get("repository") or {}).get("issue")) or {}
+    if isinstance(data, dict) and isinstance(data.get("comments"), dict):
+        return facts_from_graphql(data)
+    if not isinstance(data, dict) or not isinstance(data.get("comments"), list):
+        raise QuantError(f"{path}: not an issue record (expected the GraphQL issue node or facts with a comments list)")
+    facts = {"number": data.get("number"), "state": str(data.get("state") or "").lower(), "body": data.get("body") or "",
+             "created_at": data.get("created_at") or "", "edited_at": data.get("edited_at") or "", "comments": []}
+    for c in data["comments"]:
+        author = str(c.get("author") or "")
+        facts["comments"].append({"id": _comment_id(c.get("id")), "author": author, "bot": bool(c.get("bot")) or author.endswith("[bot]"),
+                                  "editor": str(c.get("editor") or ""), "at": c.get("at") or "", "body": c.get("body") or ""})
+    return facts
+
+
+def _last_line(text: str) -> str:
+    lines = [line for line in (text or "").splitlines() if line.strip()]
+    return lines[-1] if lines else "no error message"
+
+
+def fetch_facts(repo: str, number: int, run: Runner = subprocess.run) -> dict:
+    """The issue's record, read with gh as the account gh is logged in with."""
+    owner, name = repo.split("/", 1)
+    result = run(["gh", "api", "graphql", "-f", f"query={QUERY}", "-f", f"owner={owner}", "-f", f"name={name}",
+                  "-F", f"number={number}"], capture_output=True, text=True, timeout=120)
+    if result.returncode != 0:
+        raise QuantError(f"gh api graphql could not read {repo}#{number}: {_last_line(result.stderr)}")
+    try:
+        data = json.loads(result.stdout)
+    except ValueError as exc:
+        raise QuantError(f"gh api graphql returned something other than JSON for {repo}#{number}") from exc
+    issue = (((data.get("data") or {}).get("repository") or {}).get("issue")) if isinstance(data, dict) else None
+    if not isinstance(issue, dict):
+        raise QuantError(f"{repo}#{number}: no such issue, or gh cannot read it")
+    return facts_from_graphql(issue)
+
+
+def _time(stamp: Any) -> datetime:
+    try:
+        moment = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise QuantError(f"the issue record has a time that is not ISO 8601: {stamp!r}") from exc
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def answered(facts: dict) -> set[int]:
+    """Start comments that a run has answered already, by the marker its first comment carries."""
+    return {int(m) for c in facts["comments"] for m in ANSWER_RE.findall(c["body"])}
+
+
+def counts(comment: dict, owners: list[str]) -> bool:
+    """Whether a comment can start a run: an owner wrote it, no bot, and nobody else edited it."""
+    folded = {o.casefold() for o in owners}
+    author = comment["author"]
+    if comment["bot"] or author.endswith("[bot]") or author.casefold() not in folded:
+        return False
+    return not comment["editor"] or comment["editor"].casefold() == author.casefold()
+
+
+def layout_reasons(body: str, schema: dict) -> list[str]:
+    """Text a whitelisted request may not have: anything outside the form's sections, and lines in a checkbox
+    section that are not its checkboxes."""
+    out = []
+    text = body.replace("\r\n", "\n")
+    if "<!--" in text:
+        out.append("The body has an HTML comment, which GitHub does not show")
+    specs = {f["label"]: f for f in intake.fields(schema)}
+    found, _ = intake.sections(text)
+    first = next((i for i, line in enumerate(text.split("\n")) if intake._HEADING_RE.match(line)), None)
+    if any(line.strip() for line in text.split("\n")[:first]):
+        out.append("The body has text above its first ### heading")
+    if any(label not in specs for label in found):
+        out.append("The body has a ### section that the form does not have")
+    for label, section in found.items():
+        spec = specs.get(label)
+        if not spec or spec["type"] != "checkboxes":
+            continue
+        for line in intake._COMMENT_RE.sub("", section).splitlines():
+            match = intake._TICK_RE.match(line)
+            if line.strip() and not (match and match.group(2) in spec["options"]):
+                out.append(f"{label}: has lines other than its checkboxes")
+                break
+    return out
+
+
+def scope(body: str, values: dict, settings: dict, schema: dict) -> list[str]:
+    """Why a request that passes the check does not fit the launch whitelist; empty when it fits."""
+    specs = {f["id"]: f for f in intake.fields(schema)}
+    wl = settings["whitelist"]
+
+    def label(fid: str) -> str:
+        return specs[fid]["label"]
+
+    def options(fid: str, allowed: list) -> str:
+        spec = specs[fid]
+        return "; ".join(spec["options"][intake.option_values(spec).index(v)] for v in allowed) or "none"
+
+    out = layout_reasons(body, schema)
+    if values.get("model") not in wl["models"]:
+        out.append(f"{label('model')}: not on the whitelist ({'; '.join(wl['models'])})")
+    for fid, key in (("device", "devices"), ("objective", "objectives"), ("action", "actions"), ("pipeline", "pipelines")):
+        if values.get(fid) not in wl[key]:
+            out.append(f"{label(fid)}: {'empty' if not values.get(fid) else 'not on the whitelist'}; choose {options(fid, wl[key])}")
+    if values.get("machine") not in wl["machines"]:
+        out.append(f"{label('machine')}: not on the whitelist ({'; '.join(wl['machines'])})")
+    gpus = [int(g) for g in values["gpus"].split(",")] if values.get("gpus") else []
+    allowed_gpus = ", ".join(str(g) for g in wl["gpus"])
+    if not gpus:
+        out.append(f"{label('gpus')}: empty; list one or more of GPUs {allowed_gpus}")
+    elif not set(gpus) <= set(wl["gpus"]):
+        out.append(f"{label('gpus')}: only GPUs {allowed_gpus} run without approval")
+    elif len(set(gpus)) != len(gpus):
+        out.append(f"{label('gpus')}: lists a GPU more than once")
+    elif values.get("tp") and int(values["tp"]) != len(gpus):
+        out.append(f"{label('tp')}: leave it empty or give the number of GPUs listed")
+    for fid, key in (("validation", "validation"), ("allowed_ops", "allowed_ops")):
+        if not set(values.get(fid) or []) <= set(wl[key]):
+            out.append(f"{label(fid)}: only these may be ticked: {options(fid, wl[key])}")
+    for fid in FREE_TEXT:
+        if values.get(fid):
+            out.append(f"{label(fid)}: must be empty")
+    return out
+
+
+def run_request(req: dict, settings: dict, issue: int, start: dict) -> dict:
+    """The request with what a whitelisted run takes from intake/launch.yml: paths, image, work directory and port."""
+    machine = settings["machines"][req["machine"]]
+    fill = {"model": req["model"].split("/")[-1], "device": req["device"], "pipeline": req["pipeline"], "issue": int(issue)}
+    out = dict(req)
+    out.update(paths=f"Source: {machine['source'].format(**fill)}\nOutput: {machine['output'].format(**fill)}",
+               image=machine["image"], work_dir=machine["work_dir"].format(**fill), port=machine["port"],
+               by=start["author"], note=f"start comment {start['id']} on issue #{int(issue)}")
+    return out
+
+
+def decide(facts: dict, owners: list[str], settings: dict, schema: dict, database: dbmod.Database) -> dict:
+    """``outcome`` is "start", "wait" (an owner's start comment for a request outside the whitelist) or "none"."""
+    def result(outcome: str, reasons: list[str], start: dict | None = None, req: dict | None = None) -> dict:
+        return {"outcome": outcome, "reasons": reasons, "comment": start, "request": req}
+
+    if facts["state"] != "open":
+        return result("none", ["the issue is closed"])
+    keyword = [c for c in facts["comments"] if START_KEYWORD in c["body"].casefold()]
+    by_owner = [c for c in keyword if counts(c, owners)]
+    edited = _time(facts["edited_at"] or facts["created_at"])
+    fresh = [c for c in by_owner if _time(c["at"]) > edited]
+    if not fresh:
+        if not keyword:
+            why = "the issue has no start comment"
+        elif not by_owner:
+            why = f"a start comment counts only from an owner listed in {intake.OWNERS_PATH}, and only if nobody else edited it"
+        else:
+            why = "the issue body was edited after the last start comment from an owner, so an owner reads it and comments again"
+        return result("none", [why])
+    start = max(fresh, key=lambda c: _time(c["at"]))
+    if start["id"] in answered(facts):
+        return result("none", ["the latest start comment from an owner has been answered already; "
+                               "an owner comments again to start another run"], start)
+    values, problems = intake.check(facts["body"], schema)
+    if problems:
+        return result("none", ["the request does not pass the request check, whose comment on the issue lists what to fix"], start)
+    req = intake.request(values, database)
+    reasons = scope(facts["body"], values, settings, schema)
+    if start["body"].strip().casefold() != START_KEYWORD:
+        reasons.append("The start comment has text besides the start keyword")
+    if reasons:
+        return result("wait", reasons, start, req)
+    return result("start", [], start, run_request(req, settings, facts["number"], start))
+
+
+def guard(text: str, answer: bool = False) -> str:
+    """The text, if a run may post it: never a word that starts an agent, and the answer marker only from
+    ``launch check`` (``answer``)."""
+    folded = text.casefold()
+    found = [w for w in TRIGGER_WORDS if w in folded] + ([] if answer or ANSWER_TAG not in folded else [ANSWER_TAG])
+    if found:
+        raise QuantError(f"refusing to post a comment that contains {', '.join(found)}: a comment from a run must "
+                         "not start another run or another agent")
+    if not text.strip():
+        raise QuantError("refusing to post an empty comment")
+    if len(text) > MAX_COMMENT:
+        raise QuantError(f"refusing to post a comment longer than {MAX_COMMENT} characters; put details in a file")
+    return text
+
+
+def neutralize(text: str) -> str:
+    """Text that quotes the issue, with the start keyword and the mentions in TRIGGER_WORDS made inert."""
+    text = re.sub(re.escape(START_KEYWORD), "[start keyword]", text, flags=re.I)
+    return re.sub(r"@(?=cursor|codex|claude)", "", text, flags=re.I)
+
+
+def _gpus(req: dict) -> str:
+    return ", ".join(req["gpus"].split(","))
+
+
+def render(decision: dict, settings: dict, run_url: str = "") -> str:
+    """The comment that answers the trigger."""
+    approver = settings["approver"]
+    where = f" ({run_url})" if run_url else ""
+    if decision["outcome"] == "none":
+        return guard(f"Not started: {'; '.join(decision['reasons'])}. See {intake.LAUNCH_DOC}.\n")
+    start = decision["comment"]
+    lines = [f"<!-- {ANSWER_TAG} answered={int(start['id'])} -->"]
+    if decision["outcome"] == "wait":
+        lines += [f"## Waiting for {approver}", "",
+                  f"Nothing was run. This request, or its start comment, is outside the launch whitelist in "
+                  f"{intake.LAUNCH_PATH}, so it waits for {approver} to approve it:", ""]
+        lines += [f"- {r}" for r in decision["reasons"]]
+        lines += ["", f"To go ahead, {approver} approves it in the conversation of this run{where}, or edits the request "
+                      "to fit the whitelist and posts a new start comment. A comment on this issue approves nothing. "
+                      f"See {intake.LAUNCH_DOC}."]
+    else:
+        req = decision["request"]
+        lines += ["## Run started", "",
+                  f"The request fits the launch whitelist in {intake.LAUNCH_PATH}, so this run started on the start "
+                  f"comment by {start['author']} without further approval.", "",
+                  "| | |", "|---|---|", f"| Model | {req['model']} |", f"| Machine | {req['machine']}, GPUs {_gpus(req)} |",
+                  f"| Pipeline | {req['pipeline']} |", f"| GSM8K | {'yes' if 'gsm8k' in req['validation'] else 'no'} |", "",
+                  "Progress and results follow as comments from this run. Edits to the issue from now on do not change "
+                  f"it; to stop it, {approver} says so in the conversation of this run{where}."]
+    return guard("\n".join(lines) + "\n", answer=True)
+
+
+def summary(decision: dict, settings: dict) -> list[str]:
+    """What `launch check` prints: the decision, then for a start the commands to run."""
+    if decision["outcome"] == "none":
+        return [f"Not started: {'; '.join(decision['reasons'])}.", "Run nothing for this request."]
+    start = decision["comment"]
+    if decision["outcome"] == "wait":
+        return ([f"Waiting for {settings['approver']}: the request or its start comment {start['id']} is outside the "
+                 "launch whitelist:"] + [f"  - {r}" for r in decision["reasons"]]
+                + ["Run nothing for this request: no download, no job, no GPU, no other machine."])
+    req = decision["request"]
+    return [f"Start: {req['model']} on {req['machine']} GPUs {_gpus(req)}, pipeline {req['pipeline']}, GSM8K "
+            f"{'yes' if 'gsm8k' in req['validation'] else 'no'}; start comment {start['id']} by {start['author']}."]
+
+
+def preview(reasons: list[str], settings: dict) -> list[str]:
+    """The intake-check comment's lines on whether a start comment would run the request as it stands."""
+    if not reasons:
+        return [f"Launch whitelist: this request fits {intake.LAUNCH_PATH}, so an owner's start comment would run it "
+                "without further approval."]
+    return ([f"Launch whitelist: this request does not fit {intake.LAUNCH_PATH}, so an owner's start comment would "
+             f"make it wait for {settings['approver']}:", ""] + [f"- {r}" for r in reasons])
+
+
+def post_comment(repo: str, number: int, text: str, run: Runner = subprocess.run) -> str:
+    """Post a comment with gh and return its URL. The caller has passed the text through ``guard``."""
+    with tempfile.TemporaryDirectory() as tmp:
+        payload = Path(tmp) / "comment.json"
+        payload.write_text(json.dumps({"body": text}), encoding="utf-8")
+        result = run(["gh", "api", "--method", "POST", f"repos/{repo}/issues/{int(number)}/comments", "--input", str(payload),
+                      "--jq", ".html_url"], capture_output=True, text=True, timeout=120)
+    if result.returncode != 0:
+        raise QuantError(f"gh could not post the comment on {repo}#{number}: {_last_line(result.stderr)}")
+    return result.stdout.strip()
