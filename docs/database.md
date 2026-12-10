@@ -9,7 +9,7 @@ reference between records, and runs in CI.
 | Kind | Location | One record is |
 |---|---|---|
 | `arch` | `db/gpus.yml` (`archs`) | A GPU architecture: FP8 flavor (FNUZ on gfx942, OCP on gfx950), whether MX scaled MFMA exists, native matrix dtypes |
-| `device` | `db/gpus.yml` (`devices`) | A GPU: CU count (the `cu_num` aiter tuned tables use), HBM size and bandwidth, dense peak TFLOPS per dtype, and how sure we are of those numbers |
+| `device` | `db/gpus.yml` (`devices`) | A GPU: CU count (the `cu_num` aiter tuned tables use), HBM size and bandwidth, dense peak TFLOPS per dtype, how sure we are of those numbers, and optionally `interconnect`: GPU-to-GPU copy, all-to-all and all-reduce metrics measured on one machine, whose conditions name the machine and the GPU count |
 | `workload` | `db/workloads.yml` | A named benchmark workload, so results can say `workload: 2c-request` |
 | `scheme` | `db/schemes.yml` | A quantization scheme: weight and activation dtype and granularity, bits per weight including scales, the Quark scheme that writes it, what loads it in sglang |
 | `kernel` | `db/kernels/<id>.yml` | The kernel path for one (arch, op, scheme): library, entry points, `upstream`, `fork`, `open_pr` or `unsupported`, when it is selected, tuned tables |
@@ -32,6 +32,9 @@ those sources and carries:
 A number without conditions or without a source does not pass `db check`. Derived numbers
 (for example MI308X peak TFLOPS, which AMD does not publish) say how they were derived and the
 device record carries `confidence: low`.
+
+No recommendation or estimate reads a device's `interconnect` metrics yet; they are stored for
+a communication model to calibrate against.
 
 ## What "best" means
 

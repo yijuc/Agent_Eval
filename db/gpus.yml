@@ -64,9 +64,37 @@ devices:
       AMD publishes no datasheet. Peak compute is the MI300X rate scaled by CU count (80 / 304)
       at the same 2100 MHz clock, so treat it as an upper bound. aiter tuned tables mark this
       part as cu_num 80. Memory size and bandwidth match MI300X.
+    interconnect:
+      - {name: p2p_gbps, value: 49.0, conditions: {machine: hjbog1, gpus: 8, tool: TransferBench, direction: unidirectional, stat: mean}, measured: "2026-12-11", source: hjbog1-xgmi}
+      - {name: p2p_gbps, value: 48.0, conditions: {machine: hjbog1, gpus: 8, tool: TransferBench, direction: unidirectional, stat: min}, measured: "2026-12-11", source: hjbog1-xgmi}
+      - {name: p2p_gbps, value: 49.8, conditions: {machine: hjbog1, gpus: 8, tool: TransferBench, direction: unidirectional, stat: max}, measured: "2026-12-11", source: hjbog1-xgmi}
+      - {name: p2p_gbps, value: 47.5, conditions: {machine: hjbog1, gpus: 8, tool: TransferBench, direction: bidirectional, stat: approx}, measured: "2026-12-11", source: hjbog1-xgmi, note: each direction}
+      - {name: alltoall_gbps, value: 266, conditions: {machine: hjbog1, gpus: 8, tool: TransferBench, stat: min}, measured: "2026-12-11", source: hjbog1-xgmi}
+      - {name: alltoall_gbps, value: 281, conditions: {machine: hjbog1, gpus: 8, tool: TransferBench, stat: max}, measured: "2026-12-11", source: hjbog1-xgmi}
+      - {name: allreduce_busbw_gbps, value: 25.5, conditions: {machine: hjbog1, gpus: 8, tool: rccl-tests all_reduce_perf, dtype: bf16, size_bytes: 1048576}, measured: "2026-12-11", source: hjbog1-xgmi}
+      - {name: allreduce_busbw_gbps, value: 175.6, conditions: {machine: hjbog1, gpus: 8, tool: rccl-tests all_reduce_perf, dtype: bf16, size_bytes: 16777216}, measured: "2026-12-11", source: hjbog1-xgmi}
+      - {name: allreduce_busbw_gbps, value: 296.2, conditions: {machine: hjbog1, gpus: 8, tool: rccl-tests all_reduce_perf, dtype: bf16, size_bytes: 268435456}, measured: "2026-12-11", source: hjbog1-xgmi}
+      - {name: allreduce_busbw_gbps, value: 315.9, conditions: {machine: hjbog1, gpus: 8, tool: rccl-tests all_reduce_perf, dtype: bf16, size_bytes: 1073741824}, measured: "2026-12-11", source: hjbog1-xgmi}
+      - {name: allreduce_us, value: 56.2, conditions: {machine: hjbog1, gpus: 8, tool: rccl-tests all_reduce_perf, dtype: bf16, size_bytes: 8192}, measured: "2026-12-11", source: hjbog1-xgmi}
+      - {name: allreduce_us, value: 54.3, conditions: {machine: hjbog1, gpus: 8, tool: rccl-tests all_reduce_perf, dtype: bf16, size_bytes: 16384}, measured: "2026-12-11", source: hjbog1-xgmi}
+      - {name: allreduce_us, value: 53.7, conditions: {machine: hjbog1, gpus: 8, tool: rccl-tests all_reduce_perf, dtype: bf16, size_bytes: 32768}, measured: "2026-12-11", source: hjbog1-xgmi}
+      - {name: allreduce_us, value: 55.3, conditions: {machine: hjbog1, gpus: 8, tool: rccl-tests all_reduce_perf, dtype: bf16, size_bytes: 65536}, measured: "2026-12-11", source: hjbog1-xgmi}
+      - {name: allreduce_us, value: 66.3, conditions: {machine: hjbog1, gpus: 8, tool: rccl-tests all_reduce_perf, dtype: bf16, size_bytes: 131072}, measured: "2026-12-11", source: hjbog1-xgmi}
+      - {name: allreduce_us, value: 66.2, conditions: {machine: hjbog1, gpus: 8, tool: rccl-tests all_reduce_perf, dtype: bf16, size_bytes: 262144}, measured: "2026-12-11", source: hjbog1-xgmi}
+      - {name: allreduce_us, value: 67.5, conditions: {machine: hjbog1, gpus: 8, tool: rccl-tests all_reduce_perf, dtype: bf16, size_bytes: 524288}, measured: "2026-12-11", source: hjbog1-xgmi}
+      - {name: p2p_gbps, value: 49.4, conditions: {machine: hjbog1, gpus: 4, tool: TransferBench, direction: unidirectional, stat: approx}, measured: "2026-12-11", source: hjbog1-xgmi}
+      - {name: alltoall_gbps, value: 121, conditions: {machine: hjbog1, gpus: 4, tool: TransferBench, stat: approx}, measured: "2026-12-11", source: hjbog1-xgmi}
+      - {name: allreduce_busbw_gbps, value: 141.5, conditions: {machine: hjbog1, gpus: 4, tool: rccl-tests all_reduce_perf, dtype: bf16, size_bytes: 1073741824}, measured: "2026-12-11", source: hjbog1-xgmi}
+      - {name: allreduce_us, value: 30, conditions: {machine: hjbog1, gpus: 4, tool: rccl-tests all_reduce_perf, dtype: bf16, message: small, stat: min}, measured: "2026-12-11", source: hjbog1-xgmi, note: the time for each message size was not kept}
+      - {name: allreduce_us, value: 33, conditions: {machine: hjbog1, gpus: 4, tool: rccl-tests all_reduce_perf, dtype: bf16, message: small, stat: max}, measured: "2026-12-11", source: hjbog1-xgmi, note: the time for each message size was not kept}
     sources:
       - {id: mi308x-derived, kind: derived, ref: "MI300X vendor numbers x 80/304; cu_num 80 rows in aiter/configs/*.csv", date: "2026-12-08"}
-    updated: "2026-12-08"
+      - id: hjbog1-xgmi
+        kind: measurement
+        ref: "TransferBench and rccl-tests all_reduce_perf on hjbog1, an 8x MI308X machine under ROCm, run on all 8 GPUs and on 4"
+        date: "2026-12-11"
+        note: The raw logs were not kept. The ROCm and RCCL versions were not recorded with the numbers.
+    updated: "2026-12-11"
 
   - id: mi355x
     name: AMD Instinct MI355X
