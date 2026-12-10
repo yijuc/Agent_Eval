@@ -4,7 +4,7 @@
 #   MODEL_PATH=... TP=8 IMAGE=... MOUNT=... RESULTS_DIR=... ./run_gsm8k.sh
 #
 # Optional: GPUS (else TP idle GPUs are picked), PORT (30000), SGLANG_ARGS (extra server flags),
-# NUM_QUESTIONS (1319 = the full test set), NUM_SHOTS (5), PARALLEL (128), MAX_NEW_TOKENS (512),
+# NUM_QUESTIONS (200: the first 200 test questions, gsm8k-200), NUM_SHOTS (5), PARALLEL (128), MAX_NEW_TOKENS (512),
 # SERVER_TIMEOUT seconds (3600). Writes server.log, gsm8k.log and conditions.json to RESULTS_DIR.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,7 +13,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 : "${MODEL_PATH:?set MODEL_PATH}" "${TP:?set TP}" "${RESULTS_DIR:?set RESULTS_DIR}"
 PORT="${PORT:-30000}"
-NUM_QUESTIONS="${NUM_QUESTIONS:-1319}"
+NUM_QUESTIONS="${NUM_QUESTIONS:-200}"
 NUM_SHOTS="${NUM_SHOTS:-5}"
 PARALLEL="${PARALLEL:-128}"
 MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-512}"
