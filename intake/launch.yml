@@ -35,6 +35,12 @@ whitelist:
   validation: [gsm8k]
   # Allowed operations: these may be ticked or not; uploading and pull requests may not be ticked.
   allowed_ops: [download, run]
+  # Plan edits: an owner's `/quant-plan <layer>=<scheme>` comment (see docs/launching-agent.md) may change
+  # these layer types to these schemes without approval, when the database and rules also allow
+  # the scheme for that layer on the target architecture. Any other edit makes the request wait.
+  plan_edits:
+    layers: [moe, shared_expert, attention, dense_mlp]
+    schemes: [keep, fp8_ptpc]
 
 # What a whitelisted run uses on each machine, in place of the request's paths and images.
 # {model} is the part of the model id after the slash; {device}, {pipeline} and {issue} are the

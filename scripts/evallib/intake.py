@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from . import db as dbmod
-from . import yamlio
+from . import l10n, yamlio
 from .common import REPO_ROOT, QuantError, slug
 
 SCHEMA_PATH = "intake/schema.yml"
@@ -285,7 +285,7 @@ def request(values: dict[str, Any], database: dbmod.Database) -> dict[str, Any]:
         "validation": values.get("validation") or [], "reference": values.get("reference"), "machine": values.get("machine"),
         "gpus": values.get("gpus"), "paths": values.get("paths"), "images": values.get("images"),
         "allowed": values.get("allowed_ops") or [], "notes": values.get("notes"),
-        "image": None, "work_dir": None, "port": None, "by": None, "note": None,
+        "image": None, "work_dir": None, "port": None, "by": None, "note": None, "plan_edits": [],
     }
 
 
@@ -310,6 +310,11 @@ def commands(req: dict[str, Any]) -> list[dict[str, Any]]:
         {"where": "local", "needs": None, "command": f"{CLI} recommend --analysis {analysis} --arch {req['arch']} "
                                                      f"--device {req['device']}{tp} --objective {req['objective']} --hub {hub} --out {plan}"},
     ]
+    for edit in req.get("plan_edits") or []:
+        note = f"plan comment {int(edit['id'])}"
+        steps.append({"where": "local", "needs": None,
+                      "command": f"{CLI} plan set {plan} --group {q(edit['group'])} --scheme {q(edit['scheme'])} --allowed-only "
+                                 f"--by {q(edit['by'])} --note {q(note)}"})
     if req.get("pipeline"):
         steps.append({"where": "local", "needs": None,
                       "command": f"{CLI} plan set-pipeline {plan} --kind {req['pipeline']} --by {q(req.get('by') or 'the request')} "
@@ -350,10 +355,31 @@ def blocked(req: dict[str, Any], steps: list[dict[str, Any]]) -> list[str]:
 
 
 COMMENT_MARKER = "<!-- agent-quant:intake-check -->"
+_COMMENT_TEXT: dict[str, dict] = {
+    "en": {
+        "problems": "Request check: {n} problem(s)", "passes": "Request check: passes",
+        "fix": "Edit the issue body to fix them, keeping the `###` headings. The check runs again after each edit.",
+        "flagged": "Ticked operations that affect other people. The repository owner confirms them before the agent does them:",
+        "no_report": "No plan report this time: {why}.",
+        "why": {"not_read": "the model was not read in this run",
+                "hub": "the HuggingFace Hub could not be read for this model (not found, gated, or unreachable)",
+                "analysis": "the model could not be analyzed or planned"},
+        "why_unexpected": "unexpected {name} while reading the model",
+        "next_head": "### What happens next",
+        "next": "Nothing starts from this comment, and nothing runs on a GPU. When an owner starts the run it follows the plan "
+                "above ({doc}).",
+        "fix_next": "Fix the problems above, then ask an agent in Cursor or Claude Code, for example: "
+                    "\"Handle the quantization request in {target}. Follow AGENTS.md and agent/rules.md, and stop after the plan.\" "
+                    "The user guide covers each step through the database proposal: {guide}",
+    },
+}
 GUIDE_PATH = "docs/user-guide.md"
 LAUNCH_DOC = "docs/launching-agent.md"
 OWNERS_PATH = "intake/owners.yml"
 LAUNCH_PATH = "intake/launch.yml"
+
+
+_COMMENT_TEXT.update(l10n.extra("comment"))
 
 
 def _fence(lines: list[str]) -> list[str]:
@@ -363,35 +389,33 @@ def _fence(lines: list[str]) -> list[str]:
     return [f"{fence}text", text, fence]
 
 
-def comment(problems: list[str], flagged_ops: list[str], plan: list[str] | None,
-            issue: int | None = None, repo: str | None = None, launch: list[str] | None = None) -> str:
+def comment(problems: list[str], flagged_ops: list[str], report: list[str] | None, issue: int | None = None,
+            repo: str | None = None, launch: list[str] | None = None, lang: str = "en", unavailable: str | None = None) -> str:
     """The issue comment the intake-check workflow keeps up to date. Text from the issue appears only in code blocks;
-    ``launch`` is fixed text about the launch whitelist."""
+    ``report`` is the plan report (``planreport.render``), ``unavailable`` says why there is none for a request that passes
+    the check, and ``launch`` is fixed text about the launch whitelist."""
+    t = _COMMENT_TEXT[lang]
     out = [COMMENT_MARKER]
     if problems:
-        out += [f"## Request check: {len(problems)} problem(s)", "",
-                "Edit the issue body to fix them, keeping the `###` headings. The check runs again after each edit.", ""]
+        out += [f"## {t['problems'].format(n=len(problems))}", "", t["fix"], ""]
         out += _fence(problems)
     else:
-        out.append("## Request check: passes")
+        out.append(f"## {t['passes']}")
     if flagged_ops:
-        out += ["", "Ticked operations that affect other people. The repository owner confirms them before the agent does them:", ""]
+        out += ["", t["flagged"], ""]
         out += _fence(flagged_ops)
-    if plan:
-        out += ["", "### Next commands", "",
-                "What the agent runs, in order. A step marked [not allowed] needs its operation ticked under Allowed operations.", ""]
-        out += _fence(plan)
-    target = (f"issue #{issue}" + (f" of {repo}" if repo else "")) if issue else "this issue"
-    guide, launch_doc = (f"https://github.com/{repo}/blob/HEAD/{p}" if repo else p for p in (GUIDE_PATH, LAUNCH_DOC))
-    out += ["", "### What happens next", "",
-            "This check does not start an agent, and nothing runs on a GPU yet. Once a Cursor Automation watches this "
-            f"repository (none does yet), an owner listed in {OWNERS_PATH} starts a run with the start comment described "
-            f"in {launch_doc}. Until then, ask an agent in Cursor or Claude Code, for example:", ""]
-    out += _fence([f"Handle the quantization request in {target}. Follow AGENTS.md and agent/rules.md, "
-                   "reply with the sections of templates/request-reply.md, and stop after the plan."])
+    if report:
+        out += [""] + report
+    elif unavailable and not problems:
+        why = t["why_unexpected"].format(name=unavailable.split(":", 1)[1]) if unavailable.startswith("unexpected:") else t["why"][unavailable]
+        out += ["", t["no_report"].format(why=why)]
+    launch_doc = f"https://github.com/{repo}/blob/HEAD/{LAUNCH_DOC}" if repo else LAUNCH_DOC
     if launch:
         out += [""] + launch
-    out += ["", "When you agree with the plan, tell the agent to go ahead. GPU steps run only on the machine the request "
-                "names, from an agent session that can reach it, and only those whose operation is ticked. "
-                f"The user guide covers each step through the database proposal: {guide}"]
+    if not problems:
+        out += ["", t["next_head"], "", t["next"].format(doc=launch_doc)]
+    else:
+        target = (f"issue #{issue}" + (f" of {repo}" if repo else "")) if issue else "this issue"
+        guide = f"https://github.com/{repo}/blob/HEAD/{GUIDE_PATH}" if repo else GUIDE_PATH
+        out += ["", t["next_head"], "", t["fix_next"].format(guide=guide, target=target)]
     return "\n".join(out) + "\n"

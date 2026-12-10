@@ -24,6 +24,37 @@ The comment only asks for a start. The launch check decides from the record GitH
 each comment, who edited it, and when the issue body was last edited. It never quotes the issue
 in what it posts.
 
+## Changing the plan before a run
+
+The `intake-check` comment ends with a plan report: each layer type of the model, its source size and format, the planned
+scheme and size, and the share of the target GPUs' memory it takes, with whether the plan fits. Under the table it lists
+the changes the database and the rules allow for each layer type, with their effect on the total. An owner picks one by
+commenting on the issue with nothing but one line:
+
+```text
+/quant-plan moe=fp8_ptpc attention=keep
+/quant-plan reset
+```
+
+Layer names are `moe`, `shared_expert`, `attention`, `dense_mlp` and `lm_head`; a scheme is a database id or `keep`. The
+workflow runs again on a comment that starts with `/quant-plan`, reads the issue's comments with `gh`, and makes the report
+with the changes applied. A plan-edit comment counts under the same conditions as a start comment: an owner wrote it, no
+bot, nobody else edited it, and it was posted after the last edit of the issue body. A later comment replaces an earlier one
+for the same layer, and `reset` drops them all. A comment that is not exactly one such line counts for nothing, and the
+report only counts how many comments did not count, with a fixed reason, never quoting them.
+
+Why comments and not checkboxes: a checkbox in the bot's comment is an edit of that comment, which anyone with write access
+can make and which records only the last editor; the next run of the workflow would also overwrite it. A comment keeps its
+author and its editor, so the launch check can apply the owner rule to it, and the report can be rebuilt from the comments
+alone.
+
+The start comment applies the plan edits posted before it; later ones change nothing. `launch check` checks them against
+`whitelist.plan_edits` in `intake/launch.yml`: an edit of a layer or to a scheme that is not listed makes the run wait for the
+approver, with a fixed sentence naming the layer and scheme. The run then writes one `plan set --allowed-only` step per edit
+right after `recommend`. That option leaves the layers the rules fix to `keep` (router, lm_head, small GEMMs and non-GEMM
+tensors) alone and refuses a scheme without a kernel record on the target architecture, so a scheme the database does not
+allow stops the run before any download.
+
 ## Who can start a run
 
 [intake/owners.yml](../intake/owners.yml) lists the owners by GitHub login: `yijuc`, the login of
@@ -59,6 +90,7 @@ approval. A request fits it when every field has a value from this table:
 | Objective | Any of the three |
 | Allowed operations | Download and Run, ticked or not; Upload and the pull request not ticked |
 | Tensor parallel size | Empty, or the number of GPUs listed |
+| Plan edits | None, or `/quant-plan` comments of an owner for the layers and schemes under `whitelist.plan_edits` (`moe`, `shared_expert`, `attention`, `dense_mlp`; `keep` and `fp8_ptpc`) |
 | Model revision, Scheme preferences, Acceptance criteria, Reference checkpoint, Paths on the target machine, Container images, Constraints and notes | Empty |
 
 Besides that, the body holds nothing but the form's sections: no text above the first `###`
@@ -165,7 +197,8 @@ A run posts under the account `gh` is logged in as on hjbog1, which is an owner'
 comment must never contain `/run-quant` or an `@` mention of a Cursor, Codex or Claude account:
 such a comment could start another run, and the keyword would count as the owner's start comment.
 `launch reply` refuses both, and so does `launch check` for what it posts. The `intake-check`
-comment, posted by `github-actions[bot]`, describes the start comment without writing the keyword.
+comment, posted by `github-actions[bot]`, describes the start comment without writing the keyword. It does write the
+`/quant-plan` lines that an owner may copy; those start nothing.
 Where it quotes issue text, it shows `[start keyword]` in place of the keyword and drops the `@`
 of such mentions.
 

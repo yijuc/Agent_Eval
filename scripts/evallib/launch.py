@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import db as dbmod
-from . import intake, yamlio
+from . import intake, l10n, planreport, yamlio
 from .common import REPO_ROOT, QuantError
 
 START_KEYWORD = "/run-quant"
@@ -88,6 +88,12 @@ def load_settings(schema: dict, root: Path = REPO_ROOT) -> dict:
     flagged = {intake.option_values(ops)[ops["options"].index(o)] for o in ops.get("flagged_options", [])}
     if flagged & set(whitelist.get("allowed_ops") or []):
         problems.append("whitelist.allowed_ops cannot hold an operation the form flags")
+    edits = whitelist.get("plan_edits") if isinstance(whitelist.get("plan_edits"), dict) else {}
+    layers, schemes = edits.get("layers"), edits.get("schemes")
+    if not isinstance(layers, list) or not all(v in planreport.EDIT_LAYERS for v in layers):
+        problems.append(f"whitelist.plan_edits.layers must list layers from: {', '.join(planreport.EDIT_LAYERS)}")
+    if not isinstance(schemes, list) or not all(isinstance(v, str) and re.fullmatch(r"[a-z0-9_]+", v) for v in schemes):
+        problems.append("whitelist.plan_edits.schemes must list scheme ids from db/schemes.yml, or keep")
     models = whitelist.get("models")
     if not isinstance(models, list) or not all(isinstance(m, str) and intake.HF_ID_RE.fullmatch(m) for m in models):
         problems.append("whitelist.models must list HuggingFace ids")
@@ -281,6 +287,59 @@ def run_request(req: dict, settings: dict, issue: int, start: dict) -> dict:
     return out
 
 
+def plan_edits(facts: dict, owners: list[str], database: dbmod.Database, until: dict | None = None) -> tuple[list[dict], dict[str, int]]:
+    """The plan edits that count, as ``[{layer, group, scheme, by, id}]``, and how many comments did not count, by reason.
+
+    A plan-edit comment counts like a start comment: an owner wrote it, no bot, nobody else edited it, and it came after the
+    last edit of the issue body. With ``until`` (the start comment) only earlier comments count, so an edit slipped in after
+    the owner read the plan changes nothing. A later edit of a layer replaces an earlier one; ``reset`` drops them all. The
+    comment text is never kept: only a layer name from ``EDIT_LAYERS`` and a scheme id found in the database."""
+    edited = _time(facts["edited_at"] or facts["created_at"])
+    horizon = (_time(until["at"]), until["id"]) if until else None
+    ignored: dict[str, int] = {}
+    applied: dict[str, dict] = {}
+
+    def skip(reason: str) -> None:
+        ignored[reason] = ignored.get(reason, 0) + 1
+
+    for c in sorted(facts["comments"], key=lambda c: (_time(c["at"]), c["id"])):
+        if c["bot"] or c["author"].endswith("[bot]") or planreport.PLAN_KEYWORD not in c["body"].casefold():
+            continue
+        if not counts(c, owners):
+            skip("not_owner")
+        elif _time(c["at"]) <= edited:
+            skip("stale")
+        elif horizon and (_time(c["at"]), c["id"]) >= horizon:
+            skip("after_start")
+        else:
+            parsed = planreport.parse_command(c["body"])
+            if parsed is None:
+                skip("malformed")
+            elif parsed == "reset":
+                applied.clear()
+            elif any(sid != "keep" and (database.get("scheme", sid) or {}).get("applies_to") != "weights" for _, sid in parsed):
+                skip("scheme")
+            else:
+                for layer, sid in parsed:
+                    applied[layer] = {"layer": layer, "group": planreport.EDIT_LAYERS[layer], "scheme": sid,
+                                      "by": c["author"], "id": c["id"]}
+    return list(applied.values()), ignored
+
+
+def edit_reasons(edits: list[dict], settings: dict) -> list[str]:
+    """Why plan edits do not fit the whitelist; each reason is a fixed sentence with a layer name and a database scheme id."""
+    allowed = (settings["whitelist"].get("plan_edits") or {})
+    out = []
+    for e in edits:
+        if e["layer"] not in (allowed.get("layers") or []):
+            out.append(f"Plan edit {e['layer']}={e['scheme']}: the layer is not on the whitelist "
+                       f"({', '.join(allowed.get('layers') or []) or 'none'})")
+        elif e["scheme"] not in (allowed.get("schemes") or []):
+            out.append(f"Plan edit {e['layer']}={e['scheme']}: the scheme is not on the whitelist "
+                       f"({', '.join(allowed.get('schemes') or []) or 'none'})")
+    return out
+
+
 def decide(facts: dict, owners: list[str], settings: dict, schema: dict, database: dbmod.Database) -> dict:
     """``outcome`` is "start", "wait" (an owner's start comment for a request outside the whitelist) or "none"."""
     def result(outcome: str, reasons: list[str], start: dict | None = None, req: dict | None = None) -> dict:
@@ -308,7 +367,8 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
     if problems:
         return result("none", ["the request does not pass the request check, whose comment on the issue lists what to fix"], start)
     req = intake.request(values, database)
-    reasons = scope(facts["body"], values, settings, schema)
+    req["plan_edits"], _ = plan_edits(facts, owners, database, until=start)
+    reasons = scope(facts["body"], values, settings, schema) + edit_reasons(req["plan_edits"], settings)
     if start["body"].strip().casefold() != START_KEYWORD:
         reasons.append("The start comment has text besides the start keyword")
     if reasons:
@@ -337,6 +397,10 @@ def neutralize(text: str) -> str:
     return re.sub(r"@(?=cursor|codex|claude)", "", text, flags=re.I)
 
 
+def _edits(req: dict) -> str:
+    return ", ".join(f"{e['layer']}={e['scheme']}" for e in req.get("plan_edits") or []) or "none"
+
+
 def _gpus(req: dict) -> str:
     return ", ".join(req["gpus"].split(","))
 
@@ -363,7 +427,8 @@ def render(decision: dict, settings: dict, run_url: str = "") -> str:
                   f"The request fits the launch whitelist in {intake.LAUNCH_PATH}, so this run started on the start "
                   f"comment by {start['author']} without further approval.", "",
                   "| | |", "|---|---|", f"| Model | {req['model']} |", f"| Machine | {req['machine']}, GPUs {_gpus(req)} |",
-                  f"| Pipeline | {req['pipeline']} |", f"| GSM8K | {'yes' if 'gsm8k' in req['validation'] else 'no'} |", "",
+                  f"| Pipeline | {req['pipeline']} |", f"| GSM8K | {'yes' if 'gsm8k' in req['validation'] else 'no'} |",
+                  *([f"| Plan edits | {_edits(req)} |"] if req.get("plan_edits") else []), "",
                   "Progress and results follow as comments from this run. Edits to the issue from now on do not change "
                   f"it; to stop it, {approver} says so in the conversation of this run{where}."]
     return guard("\n".join(lines) + "\n", answer=True)
@@ -379,17 +444,26 @@ def summary(decision: dict, settings: dict) -> list[str]:
                  "launch whitelist:"] + [f"  - {r}" for r in decision["reasons"]]
                 + ["Run nothing for this request: no download, no job, no GPU, no other machine."])
     req = decision["request"]
+    plan_note = f", plan edits {_edits(req)}" if req.get("plan_edits") else ""
     return [f"Start: {req['model']} on {req['machine']} GPUs {_gpus(req)}, pipeline {req['pipeline']}, GSM8K "
-            f"{'yes' if 'gsm8k' in req['validation'] else 'no'}; start comment {start['id']} by {start['author']}."]
+            f"{'yes' if 'gsm8k' in req['validation'] else 'no'}{plan_note}; start comment {start['id']} by {start['author']}."]
 
 
-def preview(reasons: list[str], settings: dict) -> list[str]:
+PREVIEW_TEXT = {
+    "en": ("Launch whitelist: this request fits {path}, so an owner's start comment would run it without further approval.",
+           "Launch whitelist: this request does not fit {path}, so an owner's start comment would make it wait for {approver}:"),
+}
+
+
+PREVIEW_TEXT.update({lang: tuple(lines) for lang, lines in l10n.extra("preview").items()})
+
+
+def preview(reasons: list[str], settings: dict, lang: str = "en") -> list[str]:
     """The intake-check comment's lines on whether a start comment would run the request as it stands."""
+    fits, waits = PREVIEW_TEXT[lang]
     if not reasons:
-        return [f"Launch whitelist: this request fits {intake.LAUNCH_PATH}, so an owner's start comment would run it "
-                "without further approval."]
-    return ([f"Launch whitelist: this request does not fit {intake.LAUNCH_PATH}, so an owner's start comment would "
-             f"make it wait for {settings['approver']}:", ""] + [f"- {r}" for r in reasons])
+        return [fits.format(path=intake.LAUNCH_PATH)]
+    return [waits.format(path=intake.LAUNCH_PATH, approver=settings["approver"]), ""] + [f"- {r}" for r in reasons]
 
 
 def post_comment(repo: str, number: int, text: str, run: Runner = subprocess.run) -> str:
