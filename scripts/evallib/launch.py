@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import db as dbmod
-from . import intake, l10n, planreport, yamlio
+from . import intake, l10n, planrecord, planreport, yamlio
 from .common import REPO_ROOT, QuantError
 
 START_KEYWORD = "/run-quant"
@@ -47,6 +47,7 @@ query($owner: String!, $name: String!, $number: Int!) {
 """
 
 Runner = Callable[..., subprocess.CompletedProcess]
+Verifier = Callable[[dict, dict], dict]
 
 
 def load_owners(root: Path = REPO_ROOT) -> list[str]:
@@ -317,6 +318,8 @@ def plan_edits(facts: dict, owners: list[str], database: dbmod.Database, until: 
                 skip("malformed")
             elif parsed == "reset":
                 applied.clear()
+            elif parsed == "refresh":
+                continue
             elif any(sid != "keep" and (database.get("scheme", sid) or {}).get("applies_to") != "weights" for _, sid in parsed):
                 skip("scheme")
             else:
@@ -340,10 +343,40 @@ def edit_reasons(edits: list[dict], settings: dict) -> list[str]:
     return out
 
 
-def decide(facts: dict, owners: list[str], settings: dict, schema: dict, database: dbmod.Database) -> dict:
-    """``outcome`` is "start", "wait" (an owner's start comment for a request outside the whitelist) or "none"."""
-    def result(outcome: str, reasons: list[str], start: dict | None = None, req: dict | None = None) -> dict:
-        return {"outcome": outcome, "reasons": reasons, "comment": start, "request": req}
+def plan_reason(start: dict, facts: dict) -> tuple[dict | None, str | None]:
+    """The plan record a start comment names, or the fixed sentence why it names none that can start."""
+    ref = planrecord.parse_start(start["body"])
+    if ref is None:
+        return None, ("The start comment must be the start keyword, then plan and a plan id from the intake-check comment "
+                      "(for example plan 7-1), and nothing else")
+    issue, seq = ref
+    wanted = f"{issue}-{seq}"
+    if issue != facts.get("number"):
+        return None, f"The start comment names plan {wanted}, which belongs to another issue"
+    found = [r for r in planrecord.records(facts) if r["id"] == wanted]
+    if not found:
+        return None, (f"Plan {wanted} does not exist on this issue: no unedited plan comment by {planrecord.BOT} has that id "
+                      "among the newest 100 comments")
+    if len(found) > 1:
+        return None, f"More than one plan comment has the id {wanted}, so the start comment does not say which plan to run"
+    record = found[0]
+    if (_time(start["at"]), start["id"]) <= (_time(record["at"]), record["comment"]):
+        return None, f"The start comment is older than plan {wanted}, so it cannot be about that plan"
+    return record, None
+
+
+def decide(facts: dict, owners: list[str], settings: dict, schema: dict, database: dbmod.Database,
+           verify: Verifier | None = None) -> dict:
+    """``outcome`` is "start", "wait" (an owner's start comment that does not fit the whitelist or names no plan that can
+    start) or "none".
+
+    A start comment names a plan record (``/run-quant plan 7-2``). Once everything else fits, ``verify(record, req)``
+    rebuilds that plan from the record's inputs and the plan edits up to the start comment and returns
+    ``{"hash", "current_hash", "plan"}``: the hash with the database of the record's commit, the hash with the database of
+    this checkout, and the plan to run. Either hash differing from the record means the plan changed, and nothing starts.
+    ``verify`` raises QuantError with a fixed sentence when it cannot rebuild the plan."""
+    def result(outcome: str, reasons: list[str], start: dict | None = None, req: dict | None = None, plan: dict | None = None) -> dict:
+        return {"outcome": outcome, "reasons": reasons, "comment": start, "request": req, "plan": plan}
 
     if facts["state"] != "open":
         return result("none", ["the issue is closed"])
@@ -367,13 +400,35 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
     if problems:
         return result("none", ["the request does not pass the request check, whose comment on the issue lists what to fix"], start)
     req = intake.request(values, database)
+    req["issue"] = facts["number"]
     req["plan_edits"], _ = plan_edits(facts, owners, database, until=start)
     reasons = scope(facts["body"], values, settings, schema) + edit_reasons(req["plan_edits"], settings)
-    if start["body"].strip().casefold() != START_KEYWORD:
-        reasons.append("The start comment has text besides the start keyword")
+    record, why = plan_reason(start, facts)
+    if why:
+        reasons.append(why)
     if reasons:
         return result("wait", reasons, start, req)
-    return result("start", [], start, run_request(req, settings, facts["number"], start))
+    if verify is None:
+        raise QuantError("the launch check needs a way to rebuild the plan it starts")
+    try:
+        rebuilt = verify(record, req)
+    except QuantError as exc:
+        return result("none", [f"plan {record['id']} could not be rebuilt: {exc}"], start, req)
+    if rebuilt["hash"] != record["hash"]:
+        return result("none", [f"plan {record['id']} has changed: rebuilt from its recorded inputs and the plan edits up to the "
+                               f"start comment, it hashes to {rebuilt['hash']}, not {record['hash']}. The intake-check comment "
+                               "shows the newest plan; an owner starts that one"], start, req)
+    if rebuilt["current_hash"] != record["hash"]:
+        return result("none", [f"plan {record['id']} has changed: the database on main now makes it hash to "
+                               f"{rebuilt['current_hash']}, not {record['hash']}. An owner comments {planreport.REFRESH_COMMAND} "
+                               "for a new plan id and starts that one"], start, req)
+    pipeline = (rebuilt["plan"].get("pipeline") or {}).get("kind")
+    if req.get("pipeline") and pipeline != req["pipeline"]:
+        return result("none", [f"plan {record['id']} cannot use the pipeline the request names ({req['pipeline']}); change a "
+                               "layer type or the Pipeline field, then start the new plan"], start, req)
+    out = run_request(req, settings, facts["number"], start)
+    out.update(action="quantize", revision=record["revision"], plan_id=record["id"], plan_hash=record["hash"])
+    return result("start", [], start, out, rebuilt["plan"])
 
 
 def guard(text: str, answer: bool = False) -> str:
@@ -416,7 +471,7 @@ def render(decision: dict, settings: dict, run_url: str = "") -> str:
     if decision["outcome"] == "wait":
         lines += [f"## Waiting for {approver}", "",
                   f"Nothing was run. This request, or its start comment, is outside the launch whitelist in "
-                  f"{intake.LAUNCH_PATH}, so it waits for {approver} to approve it:", ""]
+                  f"{intake.LAUNCH_PATH} or names no plan that can start, so it waits for {approver}:", ""]
         lines += [f"- {r}" for r in decision["reasons"]]
         lines += ["", f"To go ahead, {approver} approves it in the conversation of this run{where}, or edits the request "
                       "to fit the whitelist and posts a new start comment. A comment on this issue approves nothing. "
@@ -426,7 +481,8 @@ def render(decision: dict, settings: dict, run_url: str = "") -> str:
         lines += ["## Run started", "",
                   f"The request fits the launch whitelist in {intake.LAUNCH_PATH}, so this run started on the start "
                   f"comment by {start['author']} without further approval.", "",
-                  "| | |", "|---|---|", f"| Model | {req['model']} |", f"| Machine | {req['machine']}, GPUs {_gpus(req)} |",
+                  "| | |", "|---|---|", f"| Plan | {req['plan_id']} (hash {req['plan_hash']}) |", f"| Model | {req['model']} |",
+                  f"| Machine | {req['machine']}, GPUs {_gpus(req)} |",
                   f"| Pipeline | {req['pipeline']} |", f"| GSM8K | {'yes' if 'gsm8k' in req['validation'] else 'no'} |",
                   *([f"| Plan edits | {_edits(req)} |"] if req.get("plan_edits") else []), "",
                   "Progress and results follow as comments from this run. Edits to the issue from now on do not change "
@@ -445,7 +501,7 @@ def summary(decision: dict, settings: dict) -> list[str]:
                 + ["Run nothing for this request: no download, no job, no GPU, no other machine."])
     req = decision["request"]
     plan_note = f", plan edits {_edits(req)}" if req.get("plan_edits") else ""
-    return [f"Start: {req['model']} on {req['machine']} GPUs {_gpus(req)}, pipeline {req['pipeline']}, GSM8K "
+    return [f"Start: plan {req['plan_id']} (hash {req['plan_hash']}), {req['model']} on {req['machine']} GPUs {_gpus(req)}, pipeline {req['pipeline']}, GSM8K "
             f"{'yes' if 'gsm8k' in req['validation'] else 'no'}{plan_note}; start comment {start['id']} by {start['author']}."]
 
 

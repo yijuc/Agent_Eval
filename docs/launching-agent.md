@@ -9,20 +9,60 @@ whitelist it applies, and the Automation that would start such runs once it is s
 ## How a run starts
 
 1. Someone files a request with the form. The `intake-check` comment says whether the request
-   passes the check and whether it fits the launch whitelist.
-2. An owner reads the request and comments on the issue, with nothing else in the comment:
+   passes the check and whether it fits the launch whitelist, and shows the plan report. The same
+   workflow posts the plan as a comment of its own, with a plan id such as `7-1` (issue 7, first
+   version); see [Plan comments and plan ids](#plan-comments-and-plan-ids).
+2. An owner reads the plan and comments on the issue, with nothing else in the comment than the
+   start keyword and the plan id:
 
    ```text
-   /run-quant
+   /run-quant plan 7-1
    ```
 
 3. The Automation starts an agent on hjbog1 with the instructions in
    [agent/automation-instructions.md](../agent/automation-instructions.md). Its first real step is
-   `launch check`, which reads the issue's record with `gh`, decides, and answers on the issue.
+   `launch check`, which reads the issue's record with `gh`, rebuilds the named plan, decides, and
+   answers on the issue.
 
 The comment only asks for a start. The launch check decides from the record GitHub keeps: who wrote
 each comment, who edited it, and when the issue body was last edited. It never quotes the issue
-in what it posts.
+in what it posts. Nobody edits the issue body to start a run: the start comment names the plan.
+
+## Plan comments and plan ids
+
+Each time the `intake-check` workflow makes a plan that differs from the issue's newest plan comment,
+it posts a new plan comment and never edits it afterwards. Its first line is a hidden marker:
+
+```text
+<!-- agent-quant:plan id=7-2 hash=<12 hex> body=<12 hex> db=<40 hex> revision=<40 hex> -->
+```
+
+- `id` is `<issue>-<n>`. `n` is one more than the highest `n` among the issue's plan comments, so the
+  ids are rebuilt from the comments and nothing else keeps state. Only deleting the newest plan
+  comment lets its id be given again; a start comment counts only for a plan comment older than
+  itself, so an earlier start comment never names the new one.
+- `hash` is the first 12 hex digits of the sha256 of the plan as canonical JSON, without its dates
+  (`created` and the `date` of each edit).
+- `body`, `db` and `revision` are the inputs that made the plan: the sha256 of the issue body (first
+  12 digits), the commit of `main` whose `db/` the workflow read, and the model's revision on the
+  HuggingFace Hub.
+
+The comment also shows these as a table and the plan YAML folded under it. When the comment would
+be longer than the limit of `launch.MAX_COMMENT`, the YAML is left out and the comment links the
+workflow run, which keeps it as an artifact for 90 days. Nothing reads the YAML back: the launch
+check rebuilds the plan.
+
+A plan comment counts only when `github-actions[bot]` wrote it, nobody edited it, and its marker is
+the first line and names this issue. The plan for the report and the plan comment is built the same
+way the launch check builds it: `recommend` for the request's device, objective and TP (the request's
+TP, else the number of GPUs it lists), then the plan edits, then the request's pipeline. The model is
+analyzed from the files of its Hub repository only, never with a local transformers install, so the
+workflow and hjbog1 get the same plan.
+
+The workflow's concurrency group (`intake-check-<issue>`) runs one job per issue at a time, and the
+job posts the plan comment before it updates the status comment. A job cancelled after it posted the
+plan comment leaves a plan comment that the next job finds with the same hash, so it posts no second
+one.
 
 ## Changing the plan before a run
 
@@ -48,12 +88,43 @@ can make and which records only the last editor; the next run of the workflow wo
 author and its editor, so the launch check can apply the owner rule to it, and the report can be rebuilt from the comments
 alone.
 
-The start comment applies the plan edits posted before it; later ones change nothing. `launch check` checks them against
-`whitelist.plan_edits` in `intake/launch.yml`: an edit of a layer or to a scheme that is not listed makes the run wait for the
-approver, with a fixed sentence naming the layer and scheme. The run then writes one `plan set --allowed-only` step per edit
-right after `recommend`. That option leaves the layers the rules fix to `keep` (router, lm_head, small GEMMs and non-GEMM
-tensors) alone and refuses a scheme without a kernel record on the target architecture, so a scheme the database does not
-allow stops the run before any download.
+Each change of the plan gets a new plan id. `/quant-plan refresh` makes the report and, if the plan changed (for example
+because the database on `main` changed), a new plan comment, without changing any edit.
+
+Edits are applied with `set_scheme(allowed_only=True)`, the code behind `plan set --allowed-only`: it leaves the layers the
+rules fix to `keep` (router, lm_head, small GEMMs and non-GEMM tensors) alone and refuses a scheme without a kernel record on
+the target architecture. `launch check` also checks the edits up to the start comment against `whitelist.plan_edits` in
+`intake/launch.yml`: an edit of a layer or to a scheme that is not listed makes the run wait for the approver, with a fixed
+sentence naming the layer and scheme.
+
+## How the launch check ties a start to a plan
+
+The start comment is exactly `/run-quant plan <issue>-<n>`; case and the space around it do not matter. The check then
+requires, besides the owner rules below:
+
+- one plan comment on this issue with that id, by `github-actions[bot]` and not edited;
+- the start comment posted after that plan comment.
+
+Text after the id, an id that does not exist, an id of another issue, or two plan comments with the same id make the run
+wait, with a fixed sentence. When everything else fits, the check rebuilds the plan: it analyzes the model at the recorded
+revision, reads `db/` of the recorded commit with `git archive` from the checkout that holds the run's export, takes the
+issue body as it is now and the plan edits up to the start comment, and hashes the result. If `db/` on `main` differs from
+the recorded commit, it rebuilds the plan with that too. When either hash differs from the plan comment's, nothing starts:
+"Not started: plan 7-1 has changed: ...", with the hash it got. An edit posted after the plan comment changes the plan (the
+workflow has posted a newer plan by then), and so does a changed database or model; the owner starts the newest plan. A
+plan whose pipeline is not the one the request names does not start either.
+
+When the plan rebuilds, the check writes it to `run/plans/<model>-<device>-issue<N>.yml`, and the run uses that file: it
+does not run `recommend`, `plan set` or `plan set-pipeline` again, and its second step `plan hash <plan> --expect <hash>`
+stops the run if the file changed. The analysis, the download and the job use the recorded revision.
+
+What to do: a start comment names a plan, so a request whose "What to do" is "Recommend a plan and wait for my review" and
+one whose "What to do" is "Quantize with the recommended plan" both run that plan; the owner's start comment is the review.
+`whitelist.actions` lists both. "Use a published checkpoint if one fits" asks for another kind of run and waits for the
+approver. The rest of the whitelist applies as before, to the issue body as it is when the check runs.
+
+The issue text never reaches a command: the plan id is digits, the marker fields are hex matched by a strict pattern, the
+plan comment's YAML is not read, and the run's paths, image and port come from `intake/launch.yml`.
 
 ## Who can start a run
 
@@ -65,6 +136,7 @@ Yi-Jun Chen (yijuchen on hjbog1). A start comment counts only when all of these 
 - Nobody but its author edited it.
 - It was posted after the last edit of the issue body. An edit makes every earlier start comment
   stale, so the owner reads the edited request and comments again.
+- It names a plan comment of this issue that is older than it (see above).
 - No run has answered it yet. The first comment of a run carries a hidden marker naming the start
   comment it answers, so a second trigger cannot reuse the same start comment. A marker from anyone
   counts, so a forged marker can only block a start, never cause one.
@@ -86,7 +158,7 @@ approval. A request fits it when every field has a value from this table:
 | GPUs to use | One or more of 4, 5, 6 and 7. GPUs 0-3 of hjbog1 belong to another project |
 | Pipeline | `ptpc_convert`, `quark_file2file` or `quark_ptq`, chosen in the form |
 | Validation | GSM8K ticked or not; nothing else ticked |
-| What to do | Quantize with the recommended plan |
+| What to do | Recommend a plan and wait for my review, or Quantize with the recommended plan; either runs the plan the start comment names |
 | Objective | Any of the three |
 | Allowed operations | Download and Run, ticked or not; Upload and the pull request not ticked |
 | Tensor parallel size | Empty, or the number of GPUs listed |
@@ -96,7 +168,7 @@ approval. A request fits it when every field has a value from this table:
 Besides that, the body holds nothing but the form's sections: no text above the first `###`
 heading, no `###` section the form does not have, no line in a checkbox section that is not one of
 its checkboxes, and no HTML comment, which GitHub does not show. The start comment holds nothing but
-the keyword.
+the keyword and the plan id.
 
 There is no free-text field in a request that fits. The run takes the values the request may not
 set from `intake/launch.yml`:
@@ -135,6 +207,7 @@ by yijuc without further approval.
 
 | | |
 |---|---|
+| Plan | 7-1 (hash <plan hash>) |
 | Model | Qwen/Qwen3-0.6B-FP8 |
 | Machine | hjbog1, GPUs 4 |
 | Pipeline | ptpc_convert |
@@ -152,11 +225,12 @@ whitelist. Each reason is a fixed sentence that names a field; the text of the i
 ## Waiting for yijuchen
 
 Nothing was run. This request, or its start comment, is outside the launch whitelist in
-intake/launch.yml, so it waits for yijuchen to approve it:
+intake/launch.yml or names no plan that can start, so it waits for yijuchen:
 
 - GPUs to use: only GPUs 4, 5, 6, 7 run without approval
 - Constraints and notes: must be empty
-- The start comment has text besides the start keyword
+- The start comment must be the start keyword, then plan and a plan id from the intake-check comment
+  (for example plan 7-1), and nothing else
 
 To go ahead, yijuchen approves it in the conversation of this run, or edits the request to fit the
 whitelist and posts a new start comment. A comment on this issue approves nothing. See
@@ -169,7 +243,8 @@ that repeats the reasons. A later trigger for the same start comment gets "Not s
 start comment from an owner has been answered already".
 
 **Not started** (exit code 1), when no start comment counts, the latest one was answered already,
-the issue is closed, or the body fails the request check. One line, for example:
+the issue is closed, the body fails the request check, or the named plan has changed or cannot be
+rebuilt. One line, for example:
 
 ```text
 Not started: a start comment counts only from an owner listed in intake/owners.yml, and only if
@@ -178,8 +253,9 @@ nobody else edited it. See docs/launching-agent.md.
 
 ## What a run that starts does
 
-`launch check` prints the commands of the run: the Hub search, analysis, plan, `plan set-pipeline`
-to the requested pipeline, estimate, download, `generate` with the paths and image above, then
+`launch check` writes the checked plan and prints the commands of the run: the analysis at the
+plan's revision, `plan hash` against the plan's hash, estimate, download at the plan's revision,
+`generate` with the paths and image above, then
 `GPUS=<gpus> ./run.sh preflight`, `min` (for `ptpc_convert` and `quark_file2file`), `quantize`,
 `check`, and `GPUS=<gpus> PORT=31000 ./run.sh eval` when GSM8K is ticked, and last `record`. The
 agent runs them in that order and stops at the first failure. It posts three comments through
@@ -189,7 +265,9 @@ request.
 
 Each run works in its own export of `main` under `run/launch/` of the checkout on hjbog1, so a
 change merged during a run does not change it. The export stays after the run with the job, its
-results and the proposal.
+results and the proposal. The run's files have the issue number in their names
+(`run/analysis/<model>-issue<N>.json`, `run/plans/<model>-<device>-issue<N>.yml`,
+`run/<model>-<device>-issue<N>/`), so runs for two issues never write the same file.
 
 ## Comments from a run
 
@@ -197,8 +275,9 @@ A run posts under the account `gh` is logged in as on hjbog1, which is an owner'
 comment must never contain `/run-quant` or an `@` mention of a Cursor, Codex or Claude account:
 such a comment could start another run, and the keyword would count as the owner's start comment.
 `launch reply` refuses both, and so does `launch check` for what it posts. The `intake-check`
-comment, posted by `github-actions[bot]`, describes the start comment without writing the keyword. It does write the
-`/quant-plan` lines that an owner may copy; those start nothing.
+comment and the plan comments, posted by `github-actions[bot]`, describe the start comment as
+`<start keyword> plan 7-1` without writing the keyword. They do write the `/quant-plan` lines that an owner may copy;
+those start nothing.
 Where it quotes issue text, it shows `[start keyword]` in place of the keyword and drops the `@`
 of such mentions.
 
@@ -248,12 +327,19 @@ query in `scripts/quantlib/launch.py`, or this shape:
 ```json
 {"number": 7, "state": "open", "created_at": "2026-12-10T01:00:00Z", "edited_at": "",
  "body": "### Model\n\nQwen/Qwen3-0.6B-FP8\n\n...",
- "comments": [{"id": 100, "author": "yijuc", "at": "2026-12-10T02:00:00Z", "body": "/run-quant"}]}
+ "comments": [{"id": 90, "author": "github-actions[bot]", "at": "2026-12-10T01:30:00Z",
+               "body": "<!-- agent-quant:plan id=7-1 hash=... body=... db=... revision=... -->\n..."},
+              {"id": 100, "author": "yijuc", "at": "2026-12-10T02:00:00Z", "body": "/run-quant plan 7-1"}]}
 ```
 
 ```bash
 python3 scripts/quant_cli.py launch check --repo yijuc/Agent_Quant --issue 7 --facts record.json
 ```
+
+To start, the check rebuilds the named plan: it reads the model from the Hub at the plan's revision
+and `db/` of the plan's commit with git. `--analysis <file>` takes an analysis JSON instead of the
+Hub, and `--plan-out <file>` writes the checked plan elsewhere than under `run/plans/`.
+`intake comment --facts record.json --plan-out plan.json` makes the plan comment for such a record.
 
 Step A9 of the [test plan](ticket-test-plan.md) does this for a request that fits and for one that
 does not.
@@ -261,7 +347,14 @@ does not.
 ## What the launch check does not cover
 
 - Whoever can push to `main` can change the owners and the whitelist. Protect `main`.
-- The check reads the newest 100 comments of an issue.
+- The check reads the newest 100 comments of an issue. A plan comment older than those is not seen,
+  so its id can be given again; a start comment still names only a plan comment older than itself,
+  and the plan must rebuild to that comment's hash.
+- A plan comment is trusted because `github-actions[bot]` wrote it. Every workflow of this
+  repository that posts with `GITHUB_TOKEN` posts as that account, so review workflow changes.
+- The hash covers the plan, not the issue body. The check uses the body as it is when it runs; a
+  body edit that does not change the plan does not change the hash, and the start comment must be
+  newer than the last body edit anyway.
 - An edit of the issue during a run does not change the run, and does not stop it; yijuchen stops a
   run in its conversation.
 - The GPUs of hjbog1 are shared. The steps refuse busy GPUs and ports, but they cannot keep another

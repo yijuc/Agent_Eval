@@ -276,7 +276,8 @@ def flagged(values: dict[str, Any], schema: dict) -> list[str]:
 
 def request(values: dict[str, Any], database: dbmod.Database) -> dict[str, Any]:
     """The checked values the commands use. ``image``, ``work_dir``, ``port``, ``by`` and ``note`` are not request
-    fields: a run started from a comment sets them from intake/launch.yml."""
+    fields: a run started from a comment sets them from intake/launch.yml, and ``issue``, ``plan_id`` and ``plan_hash``
+    from the issue and the plan record its start comment names."""
     device = database.require("device", values["device"])
     return {
         "model": values["model"], "revision": values.get("revision"), "device": device["id"], "arch": device["arch"],
@@ -286,6 +287,7 @@ def request(values: dict[str, Any], database: dbmod.Database) -> dict[str, Any]:
         "gpus": values.get("gpus"), "paths": values.get("paths"), "images": values.get("images"),
         "allowed": values.get("allowed_ops") or [], "notes": values.get("notes"),
         "image": None, "work_dir": None, "port": None, "by": None, "note": None, "plan_edits": [],
+        "issue": None, "plan_id": None, "plan_hash": None,
     }
 
 
@@ -294,31 +296,45 @@ def request_paths(text: str | None) -> dict[str, str]:
     return {m.group(1).lower(): m.group(2) for m in _PATH_LINE_RE.finditer(text or "")}
 
 
+def _issue_suffix(req: dict[str, Any]) -> str:
+    return f"-issue{int(req['issue'])}" if req.get("issue") else ""
+
+
+def files(req: dict[str, Any]) -> tuple[str, str, str]:
+    """The run's Hub report, analysis and plan paths. A request from an issue has the issue number in each, so two issues
+    for the same model never write the same file."""
+    name, suffix = slug(req["model"]), _issue_suffix(req)
+    return (f"run/hub/{name}{suffix}.json", f"run/analysis/{name}{suffix}.json",
+            f"run/plans/{name}-{req['device']}{suffix}.yml")
+
+
 def commands(req: dict[str, Any]) -> list[dict[str, Any]]:
     """The agent's next commands for a checked request. ``needs`` names the allowed operation a step requires."""
     q = shlex.quote
+    hub, analysis, plan = files(req)
     name = slug(req["model"])
     short = req["model"].split("/")[-1]
-    hub, analysis, plan = f"run/hub/{name}.json", f"run/analysis/{name}.json", f"run/plans/{name}-{req['device']}.yml"
     revision = f" --revision {q(req['revision'])}" if req.get("revision") else ""
     # Without a TP, generate falls back to TP 8; listed GPUs bound what the job may use.
     tp_size = req.get("tp") or (len(req["gpus"].split(",")) if req.get("gpus") else None)
     tp = f" --tp {tp_size}" if tp_size else ""
     steps = [
-        {"where": "local", "needs": None, "command": f"{CLI} hf search {q(req['model'])} --arch {req['arch']} --layout 3 --out {hub}"},
         {"where": "local", "needs": None, "command": f"{CLI} analyze --model {q(req['model'])}{revision} --out {analysis}"},
-        {"where": "local", "needs": None, "command": f"{CLI} recommend --analysis {analysis} --arch {req['arch']} "
-                                                     f"--device {req['device']}{tp} --objective {req['objective']} --hub {hub} --out {plan}"},
     ]
-    for edit in req.get("plan_edits") or []:
-        note = f"plan comment {int(edit['id'])}"
-        steps.append({"where": "local", "needs": None,
-                      "command": f"{CLI} plan set {plan} --group {q(edit['group'])} --scheme {q(edit['scheme'])} --allowed-only "
-                                 f"--by {q(edit['by'])} --note {q(note)}"})
-    if req.get("pipeline"):
-        steps.append({"where": "local", "needs": None,
-                      "command": f"{CLI} plan set-pipeline {plan} --kind {req['pipeline']} --by {q(req.get('by') or 'the request')} "
-                                 f"--note {q(req.get('note') or 'the Pipeline field of the request')}"})
+    if req.get("plan_hash"):
+        # A run started on a plan record: the launch check rebuilt the plan with its plan edits and pipeline, checked its
+        # hash and wrote it to `plan`.
+        steps.append({"where": "local", "needs": None, "command": f"{CLI} plan hash {plan} --expect {req['plan_hash']}"})
+    else:
+        steps.insert(0, {"where": "local", "needs": None,
+                         "command": f"{CLI} hf search {q(req['model'])} --arch {req['arch']} --layout 3 --out {hub}"})
+        steps.append({"where": "local", "needs": None, "command": f"{CLI} recommend --analysis {analysis} --arch {req['arch']} "
+                                                                  f"--device {req['device']}{tp} --objective {req['objective']} "
+                                                                  f"--hub {hub} --out {plan}"})
+        if req.get("pipeline"):
+            steps.append({"where": "local", "needs": None,
+                          "command": f"{CLI} plan set-pipeline {plan} --kind {req['pipeline']} --by {q(req.get('by') or 'the request')} "
+                                     f"--note {q(req.get('note') or 'the Pipeline field of the request')}"})
     steps.append({"where": "local", "needs": None, "command": f"{CLI} estimate {plan} --analysis {analysis}"})
     if "compat" in req["validation"]:
         steps.append({"where": "local", "needs": None, "command": f"{CLI} compat {plan} --analysis {analysis}"})
@@ -335,7 +351,7 @@ def commands(req: dict[str, Any]) -> list[dict[str, Any]]:
             steps.append({"where": "host", "needs": "download", "command": f"hf download {q(reference)} --local-dir {local}"})
             reference = local
     steps.append({"where": "host", "needs": "download", "command": f"hf download {q(req['model'])}{revision} --local-dir {source}"})
-    job = f"run/{name}-{req['device']}"
+    job = f"run/{name}-{req['device']}{_issue_suffix(req)}"
     flags = (f" --reference {q(reference)}" if reference else "") + (f" --image {q(req['image'])}" if req.get("image") else "") \
         + (f" --work-dir {q(req['work_dir'])}" if req.get("work_dir") else "")
     steps.append({"where": "local", "needs": None, "command": f"{CLI} generate {plan} --analysis {analysis} --model-path {source} "

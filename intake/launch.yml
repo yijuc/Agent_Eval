@@ -4,7 +4,8 @@
 # A request fits the whitelist when every field below has one of the listed values and every other
 # field of the form is empty: Model revision, Scheme preferences, Acceptance criteria, Reference
 # checkpoint, Paths on the target machine, Container images, and Constraints and notes. The body
-# may hold nothing but the form's sections, and the start comment nothing but the start keyword.
+# may hold nothing but the form's sections, and the start comment nothing but the start keyword and
+# the plan it names.
 # A request that does not fit waits for the approver: the agent says so on the issue and runs
 # nothing.
 #
@@ -29,8 +30,10 @@ whitelist:
   pipelines: [ptpc_convert, quark_file2file, quark_ptq]
   # Objective: any of the three.
   objectives: [accuracy, balanced, memory]
-  # What to do: a start comment runs the request.
-  actions: [quantize]
+  # What to do: a start comment names a plan record (`/run-quant plan <issue>-<n>`) and runs that plan,
+  # so "Recommend a plan and wait for my review" and "Quantize with the recommended plan" both fit.
+  # "Use a published checkpoint" does not: it asks for another kind of run.
+  actions: [review, quantize]
   # Validation: GSM8K may be ticked or not; nothing else may be ticked.
   validation: [gsm8k]
   # Allowed operations: these may be ticked or not; uploading and pull requests may not be ticked.
