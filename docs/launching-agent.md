@@ -61,7 +61,11 @@ A plan comment counts only when `github-actions[bot]` wrote it, nobody edited it
 the first line and names this issue. The plan for the report and the plan comment is built the same
 way the launch check builds it: `recommend` for the request's device, objective (the one its Deployment goal plans with, or
 the Objective of a request filed before that field) and TP (the request's TP, else the number of GPUs it lists), then the
-plan edits, then the request's pipeline. The goal itself is not part of the plan, so it does not change the hash. The model is
+plan edits, then the request's pipeline. With the Pipeline field empty, a plan whose layout is exactly that of a confirmed
+database result with a published checkpoint, which `recommend` would download (pipeline `existing`), takes the pipeline that
+makes that checkpoint instead, because a run started from a comment quantizes: `ptpc_convert` for
+`dsv41-flash-1017-fp4ptpc-mi308x`. The download stays in the plan YAML as the alternative. The goal itself is not part of the
+plan, so it does not change the hash. The model is
 analyzed from the files of its Hub repository only, never with a local transformers install, so the
 workflow and the run get the same plan, wherever the run is.
 
@@ -161,8 +165,10 @@ workflow has posted a newer plan by then), and so does a changed database or mod
 plan whose pipeline is not the one the request names does not start either. What the request leaves to the plan is
 checked once the plan rebuilds: with the Pipeline field empty, the plan's pipeline must be on the whitelist, and with no
 TP and no GPUs given, the plan's TP must not need more GPUs than the machine allows; otherwise the run waits. A plan that
-keeps every layer in its source format (`none`) has nothing to quantize, and one that downloads a published checkpoint
-with its layout (`existing`) quantizes nothing; each waits with a reason that says so and how to change the plan.
+keeps every layer in its source format (`none`) has nothing to quantize; it waits with a reason that says so and how to
+change the plan. A plan that downloads a published checkpoint (`existing`) is not held back, and its quantize step
+downloads the checkpoint to the output path, but a request's plan takes the pipeline that makes the checkpoint instead, as
+described above.
 
 When the plan rebuilds, the check writes it to `run/plans/<model>-<device>-issue<N>.yml`, and the run uses that file: it
 does not run `recommend`, `plan set` or `plan set-pipeline` again, and its second step `plan hash <plan> --expect <hash>`
