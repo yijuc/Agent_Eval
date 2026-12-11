@@ -392,8 +392,11 @@ Docker works, and a ROCm GPU is visible. Elsewhere, for example on Cursor's clou
 them, not even the local ones, and posts that the check passed but the run waits for a self-hosted
 GPU machine. Running the request then takes a new start comment, because the check has answered
 the old one. The `python3` of the printed commands is the instructions' interpreter (`.venv` of the
-checkout, Python 3.10 or later); `min` and `check` run their own scripts with the host's newest
-`python3.X` of 3.7 or later, since the machines' `python3` is 3.6.
+checkout, Python 3.10 or later). `generate` writes the full path of the interpreter that ran it into
+the job's `env.sh` (`AQ_GENERATE_PYTHON`), and `preflight`, `min` and `check` run their own scripts
+with it, since the machines' `python3` is 3.6 and the steps run from the job directory; on a host
+without it they take `python3` when it is 3.10 or later, else the newest `python3.X` of 3.10 or
+later, and `AQ_PYTHON` in the environment wins over all of these.
 
 On a machine that can run the job, the agent runs the commands in the order printed and stops at
 the first failure. It posts three comments through `launch reply`: the plan, the quantization
@@ -446,8 +449,9 @@ The Automation belongs to yijuchen's Cursor account. Where it runs decides what 
   - the machine's host ids under its `host_ids` in `intake/launch.yml`, which `launch host-id`
     prints. `.aq-machine` with the SSH alias, or `AQ_MACHINE` in the worker's shell, is an optional
     cross-check; delete `.aq-machine` if `/mnt/md0/yijuchen` is shared with another machine;
-  - Docker, a ROCm GPU, a `python3.X` of 3.7 or later for `min` and `check` (the machines have
-    `python3.11`), and the images that `intake/launch.yml` lists for the machine.
+  - Docker, a ROCm GPU, and the images that `intake/launch.yml` lists for the machine. `min` and
+    `check` use the interpreter that ran `generate`, else a `python3.X` of 3.10 or later on the
+    PATH (the machines have `python3.11`).
 
   `.venv` and `.aq-machine` are untracked (`.gitignore`), so each machine keeps its own. Without
   network access or pip, make the interpreter from the host's `python3.11` and the PyYAML package

@@ -68,24 +68,34 @@ aq_pick_gpus() {
 
 aq_need_absent() { [ ! -e "$1" ] || aq_die "$1 exists; refusing to overwrite"; }
 
-# The host interpreter for the job's own Python scripts, which need Python 3.7 or later: AQ_PYTHON
-# when set, else python3 when it is new enough, else the newest python3.X on PATH. The GPU machines'
-# python3 is 3.6, and the worker's PATH does not have to hold a newer one. Assign the result on a
-# line of its own, like aq_pick_gpus.
+# The version of the Python at $1, or "not runnable".
+aq_python_version() {
+  local v
+  v="$("$1" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null)" || true
+  echo "${v:-not runnable}"
+}
+
+# The host interpreter for the job's own Python scripts, Python 3.10 or later like the repository's:
+# AQ_PYTHON when set, else the interpreter that ran generate (AQ_GENERATE_PYTHON in env.sh) when this
+# host has it, else python3 when it is new enough, else the newest python3.X on PATH. The GPU
+# machines' python3 is 3.6, the worker's PATH does not have to hold a newer one, and the steps run
+# from the job directory, where a relative path to a checkout's .venv finds nothing. Assign the
+# result on a line of its own, like aq_pick_gpus.
 aq_python() {
-  local py check='import sys; sys.exit(sys.version_info < (3, 7))'
+  local py check='import sys; sys.exit(sys.version_info < (3, 10))'
   if [ -n "${AQ_PYTHON:-}" ]; then
-    "$AQ_PYTHON" -c "$check" 2>/dev/null || aq_die "AQ_PYTHON=$AQ_PYTHON is not Python 3.7 or later"
+    "$AQ_PYTHON" -c "$check" 2>/dev/null \
+      || aq_die "AQ_PYTHON=$AQ_PYTHON is not Python 3.10 or later ($(aq_python_version "$AQ_PYTHON"))"
     echo "$AQ_PYTHON"
     return 0
   fi
-  for py in python3 python3.13 python3.12 python3.11 python3.10 python3.9 python3.8 python3.7; do
-    if command -v "$py" >/dev/null 2>&1 && "$py" -c "$check" 2>/dev/null; then
+  for py in "${AQ_GENERATE_PYTHON:-}" python3 python3.14 python3.13 python3.12 python3.11 python3.10; do
+    if [ -n "$py" ] && command -v "$py" >/dev/null 2>&1 && "$py" -c "$check" 2>/dev/null; then
       echo "$py"
       return 0
     fi
   done
-  aq_die "no python3 of version 3.7 or later on this host; set AQ_PYTHON to one"
+  aq_die "no Python 3.10 or later on this host (python3: $(aq_python_version python3)${AQ_GENERATE_PYTHON:+; $AQ_GENERATE_PYTHON, which ran generate: $(aq_python_version "$AQ_GENERATE_PYTHON")}); set AQ_PYTHON to the absolute path of one, such as the checkout's .venv/bin/python3"
 }
 
 # aq_work_dir DIR...: print the first DIR that can be created, entered and written (a probe file is
