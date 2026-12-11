@@ -54,8 +54,9 @@ check rebuilds the plan.
 
 A plan comment counts only when `github-actions[bot]` wrote it, nobody edited it, and its marker is
 the first line and names this issue. The plan for the report and the plan comment is built the same
-way the launch check builds it: `recommend` for the request's device, objective and TP (the request's
-TP, else the number of GPUs it lists), then the plan edits, then the request's pipeline. The model is
+way the launch check builds it: `recommend` for the request's device, objective (the one its Deployment goal plans with, or
+the Objective of a request filed before that field) and TP (the request's TP, else the number of GPUs it lists), then the
+plan edits, then the request's pipeline. The goal itself is not part of the plan, so it does not change the hash. The model is
 analyzed from the files of its Hub repository only, never with a local transformers install, so the
 workflow and hjbog1 get the same plan.
 
@@ -118,10 +119,11 @@ When the plan rebuilds, the check writes it to `run/plans/<model>-<device>-issue
 does not run `recommend`, `plan set` or `plan set-pipeline` again, and its second step `plan hash <plan> --expect <hash>`
 stops the run if the file changed. The analysis, the download and the job use the recorded revision.
 
-What to do: a start comment names a plan, so a request whose "What to do" is "Recommend a plan and wait for my review" and
-one whose "What to do" is "Quantize with the recommended plan" both run that plan; the owner's start comment is the review.
-`whitelist.actions` lists both. "Use a published checkpoint if one fits" asks for another kind of run and waits for the
-approver. The rest of the whitelist applies as before, to the issue body as it is when the check runs.
+What to do: the form offers only "Recommend a plan and wait for review", so the issue asks for a plan and nothing more. The
+owner's start comment, which names a plan comment, is the review: the check runs that plan as a quantization, and
+`whitelist.actions` lists only `review`. A request filed before the form offered only the review may say "Quantize with the
+recommended plan" or "Use a published checkpoint if one fits"; the check still reads it, and a start comment on it waits for
+the approver. The rest of the whitelist applies as before, to the issue body as it is when the check runs.
 
 The issue text never reaches a command: the plan id is digits, the marker fields are hex matched by a strict pattern, the
 plan comment's YAML is not read, and the run's paths, image and port come from `intake/launch.yml`.
@@ -158,8 +160,8 @@ approval. A request fits it when every field has a value from this table:
 | GPUs to use | One or more of 4, 5, 6 and 7. GPUs 0-3 of hjbog1 belong to another project |
 | Pipeline | `ptpc_convert`, `quark_file2file` or `quark_ptq`, chosen in the form |
 | Validation | GSM8K ticked or not; nothing else ticked |
-| What to do | Recommend a plan and wait for my review, or Quantize with the recommended plan; either runs the plan the start comment names |
-| Objective | Any of the three |
+| What to do | Recommend a plan and wait for review, the only choice of the form (or "... wait for my review", its wording before); the start comment runs the plan it names |
+| Deployment goal | Any of the four. A request filed before the field has an Objective instead, which may be any of the three |
 | Allowed operations | Download and Run, ticked or not; Upload and the pull request not ticked |
 | Tensor parallel size | Empty, or the number of GPUs listed |
 | Plan edits | None, or `/quant-plan` comments of an owner for the layers and schemes under `whitelist.plan_edits` (`moe`, `shared_expert`, `attention`, `dense_mlp`; `keep` and `fp8_ptpc`) |
