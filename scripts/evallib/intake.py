@@ -466,9 +466,11 @@ def blocked(req: dict[str, Any], steps: list[dict[str, Any]]) -> list[str]:
 
 
 COMMENT_MARKER = "<!-- agent-quant:intake-check -->"
+PLAN_ID_RE = re.compile(r"\d+-\d+")
 _COMMENT_TEXT: dict[str, dict] = {
     "en": {
         "problems": "Request check: {n} problem(s)", "passes": "Request check: passed",
+        "problems_plan": "Request check (plan {id}): {n} problem(s)", "passes_plan": "Request check (plan {id}): passed",
         "fix": "Edit the issue body to fix them, keeping the `###` headings. The check runs again after each edit.",
         "flagged": "Ticked operations that affect other people. The repository owner confirms them before the agent does them:",
         "no_report": "No plan report this time: {why}.",
@@ -500,18 +502,30 @@ def _fence(lines: list[str]) -> list[str]:
     return [f"{fence}text", text, fence]
 
 
+def comment_marker(plan_id: str | None = None) -> str:
+    """The first line of an intake-check comment. The workflow edits the bot's comment that has the same first line, or
+    posts a new one: each plan id keeps a comment of its own, and the checks before the issue's first plan share one."""
+    if plan_id is None:
+        return COMMENT_MARKER
+    if not PLAN_ID_RE.fullmatch(plan_id):
+        raise QuantError(f"not a plan id: {plan_id!r}")
+    return f"<!-- agent-quant:intake-check plan={plan_id} -->"
+
+
 def comment(problems: list[str], flagged_ops: list[str], report: list[str] | None, issue: int | None = None,
-            repo: str | None = None, launch: list[str] | None = None, lang: str = "en", unavailable: str | None = None) -> str:
-    """The issue comment the intake-check workflow keeps up to date. Text from the issue appears only in code blocks;
-    ``report`` is the plan report (``planreport.render``), ``unavailable`` says why there is none for a request that passes
-    the check, and ``launch`` is fixed text about the launch whitelist."""
+            repo: str | None = None, launch: list[str] | None = None, lang: str = "en", unavailable: str | None = None,
+            plan_id: str | None = None) -> str:
+    """The issue comment the intake-check workflow keeps up to date for a plan id. Text from the issue appears only in code
+    blocks; ``report`` is the plan report (``planreport.render``) of plan ``plan_id``, ``unavailable`` says why there is none
+    for a request that passes the check, and ``launch`` is fixed text about the launch whitelist."""
     t = _COMMENT_TEXT[lang]
-    out = [COMMENT_MARKER]
+    out = [comment_marker(plan_id)]
     if problems:
-        out += [f"## {t['problems'].format(n=len(problems))}", "", t["fix"], ""]
+        title = t["problems_plan"].format(id=plan_id, n=len(problems)) if plan_id else t["problems"].format(n=len(problems))
+        out += [f"## {title}", "", t["fix"], ""]
         out += _fence(problems)
     else:
-        out.append(f"## {t['passes']}")
+        out.append(f"## {t['passes_plan'].format(id=plan_id) if plan_id else t['passes']}")
     if flagged_ops:
         out += ["", t["flagged"], ""]
         out += _fence(flagged_ops)

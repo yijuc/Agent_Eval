@@ -10,10 +10,11 @@ Automation.
 
 ## How a run starts
 
-1. Someone files a request with the form. The `intake-check` comment says whether the request
-   passes the check and whether it fits the launch whitelist, and shows the plan report. The same
-   workflow posts the plan as a comment of its own, with a plan id such as `7-1` (issue 7, first
-   version); see [Plan comments and plan ids](#plan-comments-and-plan-ids).
+1. Someone files a request with the form. The `intake-check` workflow posts the plan as a comment
+   of its own, with a plan id such as `7-1` (issue 7, first version), and under it the check
+   comment of that plan, "Request check (plan 7-1)": whether the request passes the check and
+   whether it fits the launch whitelist, and the plan report; see
+   [Plan comments and plan ids](#plan-comments-and-plan-ids).
 2. An owner reads the plan and comments on the issue, with nothing else in the comment than the
    start keyword and the plan id:
 
@@ -65,16 +66,32 @@ analyzed from the files of its Hub repository only, never with a local transform
 workflow and the run get the same plan, wherever the run is.
 
 The workflow's concurrency group (`intake-check-<issue>`) runs one job per issue at a time, and the
-job posts the plan comment before it updates the status comment. A job cancelled after it posted the
-plan comment leaves a plan comment that the next job finds with the same hash, so it posts no second
-one.
+job posts the plan comment before it posts or edits the check comment of that plan. A job cancelled
+after it posted the plan comment leaves a plan comment that the next job finds with the same hash, so
+it posts no second one, and it posts the missing check comment.
+
+Each plan id has its own check comment, whose first line is `<!-- agent-quant:intake-check plan=7-1 -->`
+and whose title is "Request check (plan 7-1): passed" or "... N problem(s)". The workflow edits the
+comment of `github-actions[bot]` with the same first line, or posts a new one: a new plan gets a new
+check comment, and a job that makes no new plan (an edit that leaves the plan as it is, a body with
+problems, a model the Hub cannot give) edits the check comment of the newest plan. The comments of
+older plans stay as they were. Before the issue's first plan, for example when the first body has
+problems, the check keeps one comment without a plan id (`<!-- agent-quant:intake-check -->`).
 
 ## Changing the plan before a run
 
-The `intake-check` comment ends with a plan report: each layer type of the model, its source size and format, the planned
-scheme and size, and the share of the target GPUs' memory it takes, with whether the plan fits. Under the table it lists
-the changes the database and the rules allow for each layer type, with their effect on the total. An owner picks one by
-commenting on the issue with nothing but one line:
+The check comment ends with a plan report: each layer type of the model, its source size and format, the planned
+scheme and size, and the share of the target GPUs' memory it takes, with whether the plan fits
+([Reading the plan report](#reading-the-plan-report)). Under it, "Change a layer type" has one row per weight scheme of
+`db/schemes.yml` (and `keep`) for each layer type the rules do not fix: the layer type's size with that scheme, the plan
+total, whether it fits, the decode roofline against the source, and the kernel status on the target architecture. A row
+that `/quant-plan` accepts ends with the line to comment. The others say "not accepted": `missing` means `db/kernels` has
+no record of the layer's op with that scheme on the target architecture, `unsupported` means a record says no kernel runs
+it. Their sizes and speeds show what the scheme would give if a kernel ran it. A `missing` scheme becomes a choice once a
+database proposal adds its kernel record, with its source
+([quant-db-maintenance](../.claude/skills/quant-db-maintenance/SKILL.md)). `keep` shows the kernel of the source format;
+`unknown` there means no record of that format, as for a BF16 layer, which runs on the default GEMM. An owner picks a row
+by commenting on the issue with nothing but one line:
 
 ```text
 /quant-plan moe=fp8_ptpc attention=keep
@@ -93,14 +110,38 @@ can make and which records only the last editor; the next run of the workflow wo
 author and its editor, so the launch check can apply the owner rule to it, and the report can be rebuilt from the comments
 alone.
 
-Each change of the plan gets a new plan id. `/quant-plan refresh` makes the report and, if the plan changed (for example
-because the database on `main` changed), a new plan comment, without changing any edit.
+Each change of the plan gets a new plan id, a new plan comment and a new check comment under it. `/quant-plan refresh`
+makes the report and, if the plan changed (for example because the database on `main` changed), a new plan comment,
+without changing any edit.
 
 Edits are applied with `set_scheme(allowed_only=True)`, the code behind `plan set --allowed-only`: it leaves the layers the
 rules fix to `keep` (router, lm_head, small GEMMs and non-GEMM tensors) alone and refuses a scheme without a kernel record on
 the target architecture. `launch check` also checks the edits up to the start comment against `whitelist.plan_edits` in
 `intake/launch.yml`: an edit of a layer or to a scheme that is not listed makes the run wait for the approver, with a fixed
 sentence naming the layer and scheme.
+
+## Reading the plan report
+
+The report gives each estimate one line. Behind each line (`scripts/quantlib/estimate.py` has the arithmetic):
+
+- **Sizes.** A size marked (est.) is parameters x the scheme's bits per weight in `db/schemes.yml`; the others are tensor
+  sizes read from the safetensors headers. The share is the layer type's planned weights on one GPU (split over TP where
+  the layer is split, whole where it is replicated) over one GPU's memory.
+- **Fits.** The planned weights on one GPU against the budget, the GPU's memory x `mem_fraction_static` 0.85 (sglang's
+  default). What the weights leave of the budget holds the KV cache.
+- **KV cache.** The tokens of KV cache that fit in what the weights leave, at the KV size per token from the model's
+  attention layout and the KV cache scheme (inferred). When the layout is unknown, the line says so instead.
+- **Decode.** A roofline floor for one sequence: every main-model weight byte read once per step at the device's memory
+  bandwidth in `db/devices.yml` x 0.7, against the same for the source. Real kernels are slower. It assumes a kernel runs
+  each scheme, so the rows that `/quant-plan` does not accept show what a kernel would give, not what runs today.
+- **Accuracy prior.** The sum over the changed GEMMs of their parameter share x the scheme's prior in GSM8K points against
+  the source (`accuracy_prior` in `db/schemes.yml`). A prior, not a measurement.
+- **Not counted.** Activations, CUDA graphs, communication buffers (RCCL, with TP above 1), the framework's own reserve
+  and the sglang runtime. The 15% outside the budget is the room for them.
+- **Tied lm_head.** When the config says `tie_word_embeddings=true` and the checkpoint also holds an lm_head tensor,
+  sglang loads one copy (inferred from `python/sglang/srt/models/qwen3.py`, without pipeline parallelism). The lm_head row
+  shows the file size, and the GPU memory and shares leave it out. Decode still reads the table once per step, and the
+  speed estimate counts that.
 
 ## How the launch check ties a start to a plan
 
@@ -294,12 +335,17 @@ stays after the run with the job, its results and the proposal. The run's files 
 A run posts under the account `gh` is logged in as where it runs, which on a self-hosted machine is
 an owner's. So a run's comment must never contain `/run-quant` or an `@` mention of a Cursor, Codex or Claude account:
 such a comment could start another run, and the keyword would count as the owner's start comment.
-`launch reply` refuses both, and so does `launch check` for what it posts. The `intake-check`
-comment and the plan comments, posted by `github-actions[bot]`, describe the start comment as
-`<start keyword> plan 7-1` without writing the keyword. They do write the `/quant-plan` lines that an owner may copy;
-those start nothing.
-Where it quotes issue text, it shows `[start keyword]` in place of the keyword and drops the `@`
-of such mentions.
+`launch reply` refuses both, and so does `launch check` for what it posts.
+
+The check comments and the plan comments are posted by `github-actions[bot]` with the workflow's
+token, never an owner's. They write the start comment of their plan, for example `/run-quant plan 7-1`
+in backticks, for an owner to copy: a bot's comment starts no Automation, and `launch check` never
+takes it for a start comment. That one line is the only place they write the keyword: where they
+quote issue text they show `[start keyword]` in place of it and drop the `@` of such mentions, and
+the plan comment is refused if it holds the keyword anywhere else. They also write the
+`/quant-plan` lines that an owner may copy; those start nothing. To start, comment the line on its
+own: a quote reply holds more than the start comment, so the run it triggers quantizes nothing and
+answers that the start comment must be that line and nothing else.
 
 Do not write the keyword in other comments either, for example when discussing the process: in your
 own comment it counts as a start comment.

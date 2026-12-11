@@ -21,9 +21,12 @@ from . import db as dbmod
 from . import intake, l10n, planrecord, planreport, yamlio
 from .common import REPO_ROOT, QuantError
 
-START_KEYWORD = "/run-quant"
+START_KEYWORD = planrecord.START_KEYWORD
 # Words that start an agent when a comment contains them; no comment a run posts may contain one.
 TRIGGER_WORDS = (START_KEYWORD, "@cursor", "@codex", "@claude")
+# The start comment the intake-check comments write in backticks for an owner to copy. github-actions[bot] posts them, and
+# neither the Automation nor the launch check counts a bot's comment.
+COPY_START_RE = re.compile(rf"`{re.escape(START_KEYWORD)} plan \d+-\d+`")
 ANSWER_TAG = "agent-quant:launch"
 ANSWER_RE = re.compile(r"<!-- agent-quant:launch answered=(\d+) -->")
 LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
@@ -205,6 +208,13 @@ def _time(stamp: Any) -> datetime:
 def answered(facts: dict) -> set[int]:
     """Start comments that a run has answered already, by the marker its first comment carries."""
     return {int(m) for c in facts["comments"] for m in ANSWER_RE.findall(c["body"])}
+
+
+def _copies_start(comment: dict) -> bool:
+    """A bot's comment whose only start keyword is in the start comment it writes for an owner to copy (COPY_START_RE),
+    as the intake-check and plan comments do: no attempt to start, so no reason to give about it."""
+    bot = comment["bot"] or comment["author"].endswith("[bot]")
+    return bot and START_KEYWORD not in COPY_START_RE.sub("", comment["body"]).casefold()
 
 
 def counts(comment: dict, owners: list[str]) -> bool:
@@ -391,7 +401,7 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
 
     if facts["state"] != "open":
         return result("none", ["the issue is closed"])
-    keyword = [c for c in facts["comments"] if START_KEYWORD in c["body"].casefold()]
+    keyword = [c for c in facts["comments"] if START_KEYWORD in c["body"].casefold() and not _copies_start(c)]
     by_owner = [c for c in keyword if counts(c, owners)]
     edited = _time(facts["edited_at"] or facts["created_at"])
     fresh = [c for c in by_owner if _time(c["at"]) > edited]
@@ -442,10 +452,18 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
     return result("start", [], start, out, rebuilt["plan"])
 
 
-def guard(text: str, answer: bool = False) -> str:
+def _checked_start(start: str) -> str:
+    if start and not COPY_START_RE.fullmatch(start):
+        raise QuantError("only a start comment in backticks, such as `/run-quant plan 7-1`, may be written for an owner to copy")
+    return start
+
+
+def guard(text: str, answer: bool = False, start: str = "") -> str:
     """The text, if a run may post it: never a word that starts an agent, and the answer marker only from
-    ``launch check`` (``answer``)."""
-    folded = text.casefold()
+    ``launch check`` (``answer``). ``start`` lets a plan comment of github-actions[bot] write that one start comment
+    (COPY_START_RE); a run never passes it."""
+    start = _checked_start(start)
+    folded = (text.replace(start, "") if start else text).casefold()
     found = [w for w in TRIGGER_WORDS if w in folded] + ([] if answer or ANSWER_TAG not in folded else [ANSWER_TAG])
     if found:
         raise QuantError(f"refusing to post a comment that contains {', '.join(found)}: a comment from a run must "
@@ -457,9 +475,12 @@ def guard(text: str, answer: bool = False) -> str:
     return text
 
 
-def neutralize(text: str) -> str:
-    """Text that quotes the issue, with the start keyword and the mentions in TRIGGER_WORDS made inert."""
-    text = re.sub(re.escape(START_KEYWORD), "[start keyword]", text, flags=re.I)
+def neutralize(text: str, keep: str = "") -> str:
+    """Text that quotes the issue, with the start keyword and the mentions in TRIGGER_WORDS made inert, except ``keep``:
+    the one start comment an intake-check comment writes for an owner to copy (COPY_START_RE)."""
+    keep = _checked_start(keep)
+    parts = text.split(keep) if keep else [text]
+    text = keep.join(re.sub(re.escape(START_KEYWORD), "[start keyword]", part, flags=re.I) for part in parts)
     return re.sub(r"@(?=cursor|codex|claude)", "", text, flags=re.I)
 
 

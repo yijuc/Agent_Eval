@@ -30,7 +30,8 @@ HASH_LEN = 12
 DATE_KEYS = ("created", "date")
 MARKER_RE = re.compile(rf"<!-- {TAG} id=(\d+)-(\d+) hash=([0-9a-f]{{{HASH_LEN}}}) body=([0-9a-f]{{{HASH_LEN}}}) "
                        r"db=([0-9a-f]{40}|unknown) revision=([0-9a-f]{40}|unknown) -->")
-START_RE = re.compile(r"/run-quant plan (\d+)-(\d+)", re.I)
+START_KEYWORD = "/run-quant"
+START_RE = re.compile(rf"{re.escape(START_KEYWORD)} plan (\d+)-(\d+)", re.I)
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 TEXT = {
@@ -45,9 +46,8 @@ TEXT = {
         "pipeline": "Pipeline", "pipeline_problem": "{kind} cannot do this plan, so the plan keeps {auto}",
         "yaml": "Plan YAML", "too_long": "The plan YAML is too long for a comment. It is the artifact of this workflow run: {url}",
         "no_artifact": "The plan YAML is too long for a comment, and this run has no artifact link.",
-        "go": "To quantize with this plan, an owner comments only `{keyword} plan {id}` on this issue; {keyword} is the start "
-              "keyword in {doc}, which this comment does not write.",
-        "unknown": "unknown", "keyword": "<start keyword>", "paren": " ({c})", "comma": ", ",
+        "go": "To quantize with this plan, an owner comments only `{start}` on this issue ({doc}).",
+        "unknown": "unknown", "paren": " ({c})", "comma": ", ",
     },
 }
 TEXT.update(l10n.extra("plan"))
@@ -98,6 +98,11 @@ def next_id(found: list[dict], issue: int) -> str:
 
 def latest(found: list[dict]) -> dict | None:
     return max(found, key=lambda r: r["seq"]) if found else None
+
+
+def start_comment(plan_id: str) -> str:
+    """The start comment that names a plan id, as an owner writes it."""
+    return f"{START_KEYWORD} plan {plan_id}"
 
 
 def parse_start(text: str) -> tuple[int, int] | None:
@@ -175,7 +180,7 @@ def render(record: dict, plan: dict, applied: list[dict], pipeline_problem: str 
             f"| {t['model']} | `{m.get('id')}`{t['comma']}{t['revision'].format(sha='`' + rev + '`')} |",
             f"| {t['edits']} | {edits} |",
             f"| {t['pipeline']} | {pipeline} |", ""]
-    tail = ["", t["go"].format(keyword=t["keyword"], id=record["id"], doc=doc)]
+    tail = ["", t["go"].format(start=start_comment(record["id"]), doc=doc)]
     folded = [f"<details><summary>{t['yaml']}</summary>", ""] + _fence(yamlio.dumps(plan, width=1000), "yaml") + ["", "</details>"]
     text = "\n".join(head + folded + tail) + "\n"
     if len(text) <= max_len:
