@@ -120,9 +120,9 @@ without changing any edit.
 
 Edits are applied with `set_scheme(allowed_only=True)`, the code behind `plan set --allowed-only`: it leaves the layers the
 rules fix to `keep` (router, lm_head, small GEMMs and non-GEMM tensors) alone and refuses a scheme without a kernel record on
-the target architecture. `launch check` also checks the edits up to the start comment against `whitelist.plan_edits` in
-`intake/launch.yml`: an edit of a layer or to a scheme that is not listed makes the run wait for the approver, with a fixed
-sentence naming the layer and scheme.
+the target architecture. `launch check` also checks the edits in effect for the plan it starts, those posted before that
+plan's comment, against `whitelist.plan_edits` in `intake/launch.yml`: an edit of a layer or to a scheme that is not listed
+makes the run wait for the approver, with a fixed sentence naming the layer and scheme.
 
 ## Reading the plan report
 
@@ -156,12 +156,25 @@ requires, besides the owner rules below:
 - the start comment posted after that plan comment.
 
 Text after the id, an id that does not exist, an id of another issue, or two plan comments with the same id make the run
-wait, with a fixed sentence. When everything else fits, the check rebuilds the plan: it analyzes the model at the recorded
-revision, reads `db/` of the recorded commit with `git archive` from the checkout that holds the run's export, takes the
-issue body as it is now and the plan edits up to the start comment, and hashes the result. If `db/` on `main` differs from
-the recorded commit, it rebuilds the plan with that too. When either hash differs from the plan comment's, nothing starts:
-"Not started: plan 7-1 has changed: ...", with the hash it got. An edit posted after the plan comment changes the plan (the
-workflow has posted a newer plan by then), and so does a changed database or model; the owner starts the newest plan. A
+wait, with a fixed sentence.
+
+The id may be the newest plan's or an earlier one's: `/run-quant plan 7-1` still starts plan 7-1 after plan 7-2 exists. The
+plan edits in effect for a plan are the `/quant-plan` comments that count (see above) posted before its plan comment, so
+an edit posted later changes no plan that exists; the workflow makes a new plan of it. An earlier plan, one with a newer
+plan posted before the start comment, starts only on the issue body it was made from: when the body hash of its marker is
+not the hash of the body as it is now, nothing starts ("Not started: plan 7-1 was made from another version of the issue
+body ..."). The newest plan does not need that, because a body edit that leaves the plan as it is keeps its id; it is
+rebuilt from the body as it is now, like every plan.
+
+When everything else fits, the check rebuilds the plan: it analyzes the model at the recorded revision, takes the issue body
+as it is now and the plan edits in effect for the plan, and hashes the result with `db/` of the recorded commit and, if
+`db/` on `main` differs, with that too. The run uses the plan made with `db/` on `main`. The run's export has no `.git`, so
+`db/` of the recorded commit comes from `git archive` in the checkout that holds the export, where step 2 of the
+instructions has just fetched `main`. When either hash differs from the plan comment's, nothing starts: "Not started: plan
+7-1 has changed: ...", with the hash it got. When `db/` of the recorded commit cannot be read there (a clone without that
+commit, or one that `main` no longer has), the plan starts only if `db/` on `main` gives the recorded hash, so what runs is
+still exactly the plan of the comment; otherwise "Not started: plan 7-1 could not be rebuilt: ...". A changed database or
+model needs a new plan: `/quant-plan refresh` makes one, and the owner starts it. A
 plan whose pipeline is not the one the request names does not start either. What the request leaves to the plan is
 checked once the plan rebuilds: with the Pipeline field empty, the plan's pipeline must be on the whitelist, and with no
 TP and no GPUs given, the plan's TP must not need more GPUs than the machine allows; otherwise the run waits. A plan that
@@ -587,7 +600,8 @@ does not.
   repository that posts with `GITHUB_TOKEN` posts as that account, so review workflow changes.
 - The hash covers the plan, not the issue body. The check uses the body as it is when it runs; a
   body edit that does not change the plan does not change the hash, and the start comment must be
-  newer than the last body edit anyway.
+  newer than the last body edit anyway. Only an earlier plan must also have the body hash of the
+  body as it is now.
 - An edit of the issue during a run does not change the run, and does not stop it; yijuchen stops a
   run in its conversation.
 - The check knows which machine the run is on from its host name and the host ids in

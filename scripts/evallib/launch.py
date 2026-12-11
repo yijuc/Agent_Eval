@@ -503,9 +503,10 @@ def plan_edits(facts: dict, owners: list[str], database: dbmod.Database, until: 
     """The plan edits that count, as ``[{layer, group, scheme, by, id}]``, and how many comments did not count, by reason.
 
     A plan-edit comment counts like a start comment: an owner wrote it, no bot, nobody else edited it, and it came after the
-    last edit of the issue body. With ``until`` (the start comment) only earlier comments count, so an edit slipped in after
-    the owner read the plan changes nothing. A later edit of a layer replaces an earlier one; ``reset`` drops them all. The
-    comment text is never kept: only a layer name from ``EDIT_LAYERS`` and a scheme id found in the database."""
+    last edit of the issue body. With ``until`` (``{"at", "id"}`` of a comment) only earlier comments count: the launch check
+    passes the plan comment of the plan it starts, so an edit posted after a plan was made changes nothing in that plan. A
+    later edit of a layer replaces an earlier one; ``reset`` drops them all. The comment text is never kept: only a layer
+    name from ``EDIT_LAYERS`` and a scheme id found in the database."""
     edited = _time(facts["edited_at"] or facts["created_at"])
     horizon = (_time(until["at"]), until["id"]) if until else None
     ignored: dict[str, int] = {}
@@ -574,6 +575,27 @@ def plan_reason(start: dict, facts: dict) -> tuple[dict | None, str | None]:
     if (_time(start["at"]), start["id"]) <= (_time(record["at"]), record["comment"]):
         return None, f"The start comment is older than plan {wanted}, so it cannot be about that plan"
     return record, None
+
+
+def made_at(record: dict) -> dict:
+    """The plan comment of a plan record, as ``plan_edits`` takes ``until``: the plan edits in effect for a plan are those
+    posted before its plan comment."""
+    return {"at": record["at"], "id": record["comment"]}
+
+
+def body_reason(record: dict, start: dict, facts: dict) -> str | None:
+    """Why a plan cannot start on the issue body as it is now, or None. An earlier plan, one with a newer plan posted before
+    the start comment, starts only on the body it was made from (the body hash of its marker). The newest plan keeps its id
+    when a body edit leaves the plan as it is, so its body hash can be older; it is rebuilt from the body as it is now, like
+    every plan."""
+    found = planrecord.records(facts)
+    seen = planrecord.latest([r for r in found if (_time(r["at"]), r["comment"]) < (_time(start["at"]), start["id"])])
+    now = planrecord.body_hash(facts["body"])
+    if seen is None or record["id"] == seen["id"] or record["body"] == now:
+        return None
+    return (f"plan {record['id']} was made from another version of the issue body (body hash {record['body']}, now {now}), "
+            "and an earlier plan starts only on the body it was made from; an owner starts the newest plan, "
+            f"{planrecord.latest(found)['id']}")
 
 
 def host_id(name: str) -> str:
@@ -688,12 +710,15 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
     """``outcome`` is "start", "wait" (an owner's start comment that does not fit the whitelist or names no plan that can
     start) or "none".
 
-    A start comment names a plan record (``/run-quant plan 7-2``). Once everything else fits, ``verify(record, req)``
-    rebuilds that plan from the record's inputs and the plan edits up to the start comment and returns
-    ``{"hash", "current_hash", "plan", "tp"}``: the hash with the database of the record's commit, the hash with the
-    database of this checkout, the plan to run, and the TP its report shows (optional). Either hash differing from the
-    record means the plan changed, and nothing starts. ``verify`` raises QuantError with a fixed sentence when it cannot
-    rebuild the plan. What the request leaves to the plan, its pipeline and TP, must then fit too (``plan_scope``).
+    A start comment names a plan record (``/run-quant plan 7-2``), the newest of the issue or an earlier one. The plan edits
+    in effect for it are those posted before its plan comment, so a later edit changes no plan that exists. An earlier plan
+    starts only on the issue body it was made from (``body_reason``). Once everything else fits, ``verify(record, req)``
+    rebuilds that plan from the record's inputs and those plan edits and returns ``{"hash", "current_hash", "plan", "tp",
+    "db_note"}``: the hash with the database of the record's commit (None when that database cannot be read, and
+    ``db_note`` says why), the hash with the database of this checkout, the plan to run, and the TP its report shows
+    (optional). A hash differing from the record means the plan changed, and nothing starts; without the record's database,
+    the database of this checkout must give the record's hash. ``verify`` raises QuantError with a fixed sentence when it
+    cannot rebuild the plan. What the request leaves to the plan, its pipeline and TP, must then fit too (``plan_scope``).
 
     ``here`` is where this run is: what ``locate`` returns, which finds the machine from the host name; an SSH alias
     the caller found itself; or None when the caller does not check it. A request that fits starts only when that
@@ -725,24 +750,32 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
         return result("none", ["the request does not pass the request check, whose comment on the issue lists what to fix"], start)
     req = intake.request(values, database)
     req["issue"] = facts["number"]
-    req["plan_edits"], _ = plan_edits(facts, owners, database, until=start)
-    reasons = scope(facts["body"], values, settings, schema, facts["number"]) + edit_reasons(req["plan_edits"], settings)
     record, why = plan_reason(start, facts)
+    req["plan_edits"], _ = plan_edits(facts, owners, database, until=made_at(record) if record else start)
+    reasons = scope(facts["body"], values, settings, schema, facts["number"]) + edit_reasons(req["plan_edits"], settings)
     if why:
         reasons.append(why)
     if reasons:
         return result("wait", reasons + _elsewhere_reason(values, here, settings, schema), start, req)
+    other_body = body_reason(record, start, facts)
+    if other_body:
+        return result("none", [other_body], start, req)
     if verify is None:
         raise QuantError("the launch check needs a way to rebuild the plan it starts")
     try:
         rebuilt = verify(record, req)
     except QuantError as exc:
         return result("none", [f"plan {record['id']} could not be rebuilt: {exc}"], start, req)
-    if rebuilt["hash"] != record["hash"]:
-        return result("none", [f"plan {record['id']} has changed: rebuilt from its recorded inputs and the plan edits up to the "
-                               f"start comment, it hashes to {rebuilt['hash']}, not {record['hash']}. The intake-check comment "
-                               "shows the newest plan; an owner starts that one"], start, req)
+    if rebuilt["hash"] is not None and rebuilt["hash"] != record["hash"]:
+        return result("none", [f"plan {record['id']} has changed: rebuilt from its recorded inputs and the plan edits posted "
+                               f"before its plan comment, it hashes to {rebuilt['hash']}, not {record['hash']}. An owner starts "
+                               f"another plan of the issue, or comments {planreport.REFRESH_COMMAND} for a new plan id"],
+                      start, req)
     if rebuilt["current_hash"] != record["hash"]:
+        if rebuilt["hash"] is None:
+            return result("none", [f"plan {record['id']} could not be rebuilt: with the database on main it hashes to "
+                                   f"{rebuilt['current_hash']}, not {record['hash']}, and "
+                                   f"{rebuilt.get('db_note') or 'the database of its commit cannot be read here'}"], start, req)
         return result("none", [f"plan {record['id']} has changed: the database on main now makes it hash to "
                                f"{rebuilt['current_hash']}, not {record['hash']}. An owner comments {planreport.REFRESH_COMMAND} "
                                "for a new plan id and starts that one"], start, req)
