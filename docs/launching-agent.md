@@ -206,7 +206,7 @@ request's Target machine, with its settings under `machines` in that file:
 
 | Field | Values that fit |
 |---|---|
-| Model | `Qwen/Qwen3-0.6B-FP8` or `deepseek-ai/DeepSeek-V4.1-Flash-1017`, matched exactly |
+| Model | `Qwen/Qwen3-0.6B-FP8` or `deepseek-ai/DeepSeek-V4.1-Flash-1017`, matched exactly; a machine with its own `models` setting replaces this list (hjbog2 takes any model) |
 | Target GPU | MI308X (gfx942) |
 | Target machine | `hjbog1` or `hjbog2`. A run starts only on that machine ([What a run that starts does](#what-a-run-that-starts-does)) |
 | Assign GPU indices to use | Empty, or some of the GPUs the machine allows (`gpus`: 4, 5, 6 and 7 on hjbog1, whose GPUs 0-3 belong to another project; 0 to 7 on hjbog2). Empty lets every step pick idle GPUs among those. A request filed before the field was renamed has GPUs to use instead |
@@ -236,9 +236,10 @@ settings in `intake/launch.yml`, and what it gives must be allowed there:
 
 | Setting | On hjbog1 | On hjbog2 |
 |---|---|---|
+| Models (`models`) | Not set: the whitelist's | Any model (`["*"]`) |
 | GPUs (`gpus`) | 4, 5, 6 and 7. With none listed, every step picks idle GPUs among them (`GPUS_ALLOWED=4,5,6,7`) | 0 to 7 (`GPUS_ALLOWED=0,1,2,3,4,5,6,7`) |
-| Source (`source`, `source_dirs`) | `/mnt/md0/yijuchen/models/<model name>`; a path given must lie under `/mnt/md0/yijuchen/models` | `/dev/shm/models/<model name>`; a path given must lie under `/dev/shm/models` or `/mnt/md0/yijuchen/models` |
-| Output (`output`, `output_dirs`) | `/mnt/md0/yijuchen/aq/<model name>-mi308x-<pipeline>-issue<N>`; a path given must lie under `/mnt/md0/yijuchen/aq`. `preflight` refuses an output that exists | The same default; a path given must lie under `/mnt/md0/yijuchen/aq` or `/dev/shm/models` |
+| Source (`source`, `source_dirs`) | `/mnt/md0/yijuchen/models/<model name>`; a path given must lie under `/mnt/md0/yijuchen/models` | `/dev/shm/models/<model name>`; a path given must lie under `/dev/shm` or `/mnt/md0`, such as `/mnt/md0/models/DeepSeek-V4.1-Flash-1017` |
+| Output (`output`, `output_dirs`) | `/mnt/md0/yijuchen/aq/<model name>-mi308x-<pipeline>-issue<N>`; a path given must lie under `/mnt/md0/yijuchen/aq`. `preflight` refuses an output that exists | The same default; a path given must lie under `/dev/shm` or `/mnt/md0` |
 | Work directory (`work_dir`) | `/mnt/md0/yijuchen/agent-quant-work/issue<N>` | The same |
 | Quantization image (`quant_images`) | `ptpc_convert`: the 20261202 MI308X sglang image that the [test plan](ticket-test-plan.md) uses. `quark_file2file` and `quark_ptq`: `aq-quark-test:0.13` | `ptpc_convert`: the 20261204 MI308X sglang image (`..._sglang_3a2925fe_aiter_1bcbf924_20261204`). Quark: `aq-quark-test:0.13` |
 | GSM8K image (`eval_images`) | The 20261202 sglang image | The 20261204 sglang image |
