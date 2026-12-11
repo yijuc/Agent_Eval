@@ -1,4 +1,6 @@
 __pycache__/
 *.pyc
 /run/
+/.venv
+/.aq-machine
 .cursor/plans/

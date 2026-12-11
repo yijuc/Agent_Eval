@@ -36,6 +36,9 @@ PLACEHOLDERS = {"model", "device", "pipeline", "issue"}
 # How a reason shows a path template, so that it never repeats a value from the issue.
 SHOWN = {"model": "<model name>", "device": "<device>", "pipeline": "<pipeline>", "issue": "<issue>"}
 FREE_TEXT = ("revision", "preferences", "acceptance", "paths", "images", "notes")
+# Every job container mounts MOUNT and shares the host's /dev/shm (docker run --ipc=host).
+SEEN_DIRS = (intake.MOUNT + "/", "/dev/shm/")
+ALIAS = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 MACHINE_KEYS = ("gpus", "quant_images", "eval_images", "source_dirs", "output_dirs", "source", "output", "work_dir", "port")
 PLAIN_PATH_RE = re.compile(r"(/[A-Za-z0-9._-]+)+")
 MAX_COMMENT = 60000
@@ -115,8 +118,9 @@ def _machine_problems(name: str, machine: dict, specs: dict, pipelines: list[str
     for key in ("source_dirs", "output_dirs"):
         dirs = machine.get(key)
         if not isinstance(dirs, list) or not dirs \
-                or not all(isinstance(d, str) and plain_path(d) and d.startswith(intake.MOUNT + "/") for d in dirs):
-            out.append(f"{name}.{key} must list directories under {intake.MOUNT}, the only directory the job's containers see")
+                or not all(isinstance(d, str) and plain_path(d) and d.startswith(SEEN_DIRS) for d in dirs):
+            out.append(f"{name}.{key} must list directories under {intake.MOUNT} or /dev/shm, the directories the job's "
+                       "containers see")
     for key in ("source", "output", "work_dir"):
         out += _template_problems(f"{name}.{key}", machine.get(key))
     for key, dirs in (("source", "source_dirs"), ("output", "output_dirs")):
@@ -510,8 +514,15 @@ def plan_reason(start: dict, facts: dict) -> tuple[dict | None, str | None]:
     return record, None
 
 
+def elsewhere(target: Any, here: str) -> str:
+    """Why a request that fits starts nothing on this machine; ``here`` is printed only when it is an SSH alias."""
+    where = f"this run is on {here}" if ALIAS.fullmatch(here or "") else \
+        "this run's machine does not say which it is (the checkout's .aq-machine file or AQ_MACHINE)"
+    return f"{where}, not on {target}, the request's Target machine; a run starts only on the machine the request names"
+
+
 def decide(facts: dict, owners: list[str], settings: dict, schema: dict, database: dbmod.Database,
-           verify: Verifier | None = None) -> dict:
+           verify: Verifier | None = None, here: str | None = None) -> dict:
     """``outcome`` is "start", "wait" (an owner's start comment that does not fit the whitelist or names no plan that can
     start) or "none".
 
@@ -575,6 +586,8 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
     late = plan_scope(values, settings, schema, pipeline, rebuilt.get("tp"))
     if late:
         return result("wait", late, start, req)
+    if here is not None and here != req.get("machine"):
+        return result("none", [elsewhere(req.get("machine"), here)], start, req)
     out = run_request(req, settings, facts["number"], start, pipeline, rebuilt.get("tp"))
     out.update(action="quantize", revision=record["revision"], plan_id=record["id"], plan_hash=record["hash"])
     return result("start", [], start, out, rebuilt["plan"])

@@ -24,7 +24,8 @@ fi
 aq_need_absent "${OUTPUT_PATH:?set OUTPUT_PATH}"
 for p in "${MODEL_PATH:-}" "$OUTPUT_PATH" "${REFERENCE_PATH:-}" "${AQ_REPO:-$PWD}"; do
   [ -z "$p" ] && continue
-  case "$p" in "$MOUNT"/*) ;; *) aq_die "$p is outside MOUNT=$MOUNT, so the container cannot see it" ;; esac
+  # Every job container mounts MOUNT and shares the host's /dev/shm (docker run --ipc=host).
+  case "$p" in "$MOUNT"/*|/dev/shm/*) ;; *) aq_die "$p is outside MOUNT=$MOUNT and /dev/shm, so the container cannot see it" ;; esac
 done
 free_gb="$(aq_need_space "$(dirname "$OUTPUT_PATH")" "$(( ${NEED_BYTES:-0} * 11 / 10 ))")"
 for var in TMPDIR TORCH_EXTENSIONS_DIR TRITON_CACHE_DIR; do
