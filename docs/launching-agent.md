@@ -1,10 +1,12 @@
 # Starting a run from an issue
 
-No Cursor Automation watches this repository yet, so today nothing starts a run from an issue; you
-hand a request to an agent as the [user guide](user-guide.md#3-hand-the-request-to-an-agent) says.
-This page describes the launch check that every run started from an issue goes through, the
-whitelist it applies, and the Automation that would start such runs once it is set up
-([Setting up the Automation](#setting-up-the-automation)).
+A Cursor Automation starts a run when an owner comments the start keyword on an issue
+([Setting up the Automation](#setting-up-the-automation)). To quantize, its runs need a self-hosted
+machine whose worker serves this repository. While no worker does, every run fails before it starts
+and nothing answers on the issue; you can still hand a request to an agent as the
+[user guide](user-guide.md#3-hand-the-request-to-an-agent) says. This page describes the launch
+check that every run started from an issue goes through, the whitelist it applies, and the
+Automation.
 
 ## How a run starts
 
@@ -304,35 +306,85 @@ own comment it counts as a start comment.
 
 ## Setting up the Automation
 
-Not done yet. Where the Automation runs decides what its runs can do:
+The Automation belongs to yijuchen's Cursor account. Where it runs decides what its runs can do:
 
 - On Cursor's cloud, the default, a run does the launch check and stops: the cloud has no GPU and no
   `/mnt/md0`. Its `gh` must be able to read the issue and comment on it; otherwise the check's
   answer appears only in the run's conversation.
-- A run that quantizes needs a self-hosted machine (My Machines) whose worker is online, with:
+- A run that quantizes needs a self-hosted machine (My Machines) whose worker is online and serves
+  this repository ([Starting the worker](#starting-the-worker)), with:
   - a checkout of this repository at `/mnt/md0/yijuchen/Agent_Quant` that the worker's shell can
-    write in and from which `git fetch origin` works. The agent uses it wherever the worker started
-    the agent, because the jobs' containers see only `/mnt/md0`;
+    write in and from which `git fetch origin` works without a prompt. The agent uses it wherever
+    the worker started the agent, because the jobs' containers see only `/mnt/md0`;
   - `gh auth login` as `yijuc`, with access to read issues and comment on this repository;
-  - Python 3 with PyYAML, Docker, a ROCm GPU, and the image in `intake/launch.yml`.
+  - Python 3.10 or later with PyYAML, Docker, a ROCm GPU, and the image in `intake/launch.yml`.
+    The CLI does not import under Python 3.9 or earlier, so there `launch check` and `launch reply`
+    post nothing.
 
-Then create an automation at [cursor.com/automations](https://cursor.com/automations):
+Its settings at [cursor.com/automations](https://cursor.com/automations):
 
 | Setting | Value | Notes |
 |---|---|---|
+| Trigger | Issue comment | GitHub has no "issue opened" trigger |
 | Repository | `yijuc/Agent_Quant` | |
-| Where it runs | Cloud for the launch check only; to quantize, Remote Machines, My Machines, a machine as above | The agent checks what the machine has; it never picks or reaches another machine |
-| Trigger | A comment on a GitHub issue | GitHub has no "issue opened" trigger |
-| Keyword | `/run-quant` | |
-| by | Me | See below |
+| Keyword | `/run-quant` | A comment that contains it starts a run; the launch check decides what the run does |
+| by | Me (only `yijuc`'s comments) | See below |
+| Where it runs | Cloud for the launch check only; to quantize, this repository's My Machines worker on a machine as above | With the repository selected, Cursor sends a run only to a worker of the owner that serves `yijuc/Agent_Quant`. The agent checks what the machine has; it never picks or reaches another machine |
 | Agent Instructions | The text of [agent/automation-instructions.md](../agent/automation-instructions.md) below its line | Paste it again whenever that file changes: a run also follows the file on `main`, and the stricter of the two holds |
+| Tools | None: no Comment on pull request (and no approvals), no pull request creation | A run posts with the machine's `gh` through `launch reply`. Cursor's comment tool posts as `cursor`, and with approvals it can approve a pull request |
+| Memories | Off | Issue comments are untrusted input, and a memory would carry them into later runs |
 | Run as | Me | Runs are billed to the creator. Allow Personal Machines must be on for a My Machines worker |
+
+Keep one Automation with this trigger: a second one starts a second run for the same comment.
 
 **The by setting is not the safeguard of this process; the launch check is.** With by set to
 Anyone, the keyword from any person starts a run, and that run ends with a "Not started" comment
 unless the launch check accepts it. Me saves those wasted runs and comments. A comment written by a
 bot does not start a Cursor Automation, as a test on another repository showed; that is why an
 owner, not the `intake-check` workflow, asks for each start.
+
+### Starting the worker
+
+Cursor sends a run for this repository only to a worker that serves it. A worker serves the
+repositories of its worker directories: `agent worker start` reads the git origin of each
+`--worker-dir` (by default the directory it starts in) and labels itself `repo=<owner>/<name>`,
+here `repo=yijuc/Agent_Quant`, from an SSH or an HTTPS origin alike. A worker started anywhere
+else, such as the home directory, serves no repository: every run of the Automation then fails with
+"No self-hosted workers were available for this repo." before it reaches a machine, and nothing is
+posted on the issue. `repo` is a reserved label; do not set it with `--label`.
+
+On the machine, in a tmux session, stop the worker that runs there (one data directory takes one
+worker), check the requirements above in that shell, and start the worker from the checkout:
+
+```bash
+cd /mnt/md0/yijuchen/Agent_Quant
+agent worker --name <alias>-aq --worker-dir /mnt/md0/yijuchen/Agent_Quant debug
+while true; do
+  agent worker --name <alias>-aq --worker-dir /mnt/md0/yijuchen/Agent_Quant \
+    --idle-release-timeout 0 start --verbose
+  sleep 15
+done
+```
+
+`<alias>` is the machine's SSH alias; keep the name to letters, digits and hyphens. Worker options
+go before `start` or `debug`. `debug` runs the worker's preflight diagnostics (auth, privacy,
+routing and visibility) and starts nothing. If the worker exits, the loop starts it again; to stop
+it, press Ctrl-C, then again within 15 seconds. With `--verbose`, the start log shows
+`Derived repo label from git origin` and `Worker labels` with `repo=yijuc/Agent_Quant`; without
+that label the worker serves no repository. With the repository selected, a run may go to any
+worker of the owner that serves it, so start one only on a machine as above.
+
+### When a start comment gets no answer
+
+The Automation's page in the Cursor dashboard lists its runs. A run that gets to the launch check
+answers on the issue.
+
+- The run failed with "No self-hosted workers were available for this repo.": no worker of the
+  owner serves `yijuc/Agent_Quant`. Start one as above, check that Allow Personal Machines is on,
+  and post a new start comment.
+- The run started but posted nothing: read its conversation. A `python3` older than 3.10, no
+  PyYAML, no `gh` login, or a `git fetch` that fails or asks for a password stops the run before
+  the launch check can post.
 
 ## Trying the check without starting anything
 
@@ -382,7 +434,8 @@ does not.
 - The check does not know which machine the run is on. The commands it prints use the settings that
   `intake/launch.yml` gives the request's machine (today only hjbog1: its paths, image, port and
   GPUs 4-7); the run uses them on the machine the Automation runs on, and the "Run started" comment
-  names the request's machine. Point the Automation only at a machine with that layout. The steps
-  there refuse busy GPUs and a port in use, and `preflight` refuses a missing image.
+  names the request's machine. Point the Automation only at a machine with that layout, and run a
+  worker that serves this repository only on such a machine. The steps there refuse busy GPUs and a
+  port in use, and `preflight` refuses a missing image.
 - The GPUs of hjbog1 are shared. The steps refuse busy GPUs and ports, but they cannot keep another
   project from taking a GPU between two steps.
