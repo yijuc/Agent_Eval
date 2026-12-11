@@ -260,7 +260,9 @@ plan's revision, `plan hash` against the plan's hash, estimate, download at the 
 `generate` with the paths and image above, then
 `GPUS=<gpus> ./run.sh preflight`, `min` (for `ptpc_convert` and `quark_file2file`), `quantize`,
 `check`, and `GPUS=<gpus> PORT=31000 ./run.sh eval` when GSM8K is ticked, and last `record`. The
-agent runs them in that order and stops at the first failure. It posts three comments through
+eval asks the first 200 GSM8K test questions (gsm8k-200). `generate` fixes that count in the job's
+`env.sh`, so neither the request nor a comment changes it. The agent runs the commands in that
+order and stops at the first failure. It posts three comments through
 `launch reply`: the plan, the quantization result, and the GSM8K result with the database proposal,
 which stays pending until a person applies it. It never runs `db apply`, pushes or opens a pull
 request.
