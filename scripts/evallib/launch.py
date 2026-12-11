@@ -8,8 +8,11 @@ labels and values that matched the whitelist exactly.
 
 from __future__ import annotations
 
+import hashlib
+import ipaddress
 import json
 import re
+import socket
 import string
 import subprocess
 import tempfile
@@ -37,7 +40,11 @@ FREE_TEXT = ("revision", "preferences", "acceptance", "paths", "images", "notes"
 # Every job container mounts MOUNT and shares the host's /dev/shm (docker run --ipc=host).
 SEEN_DIRS = (intake.MOUNT + "/", "/dev/shm/")
 SEEN_ROOTS = (intake.MOUNT, "/dev/shm")
-MACHINE_KEYS = ("models", "gpus", "quant_images", "eval_images", "source_dirs", "output_dirs", "source", "output", "work_dir", "port")
+MACHINE_KEYS = ("host_ids", "models", "gpus", "quant_images", "eval_images", "source_dirs", "output_dirs", "source", "output",
+                "work_dir", "port")
+HOST_ID_RE = re.compile(r"[0-9a-f]{16}")
+# Names that other machines have too, so they never identify a machine.
+LOOPBACK_NAMES = {"localhost", "localhost4", "localhost6", "ip6-localhost", "ip6-loopback"}
 PLAIN_PATH_RE = re.compile(r"(/[A-Za-z0-9._-]+)+")
 MAX_COMMENT = 60000
 
@@ -94,8 +101,9 @@ def _images(value: Any, spec: dict) -> bool:
     return isinstance(value, list) and bool(value) and all(isinstance(v, str) and re.fullmatch(spec["pattern"], v) for v in value)
 
 
-def _machine_problems(name: str, machine: dict, specs: dict, pipelines: list[str]) -> list[str]:
-    """What is wrong with one entry under machines; ``pipelines`` are the whitelisted ones, which each need an image."""
+def _machine_problems(name: str, machine: dict, specs: dict, pipelines: list[str], taken: dict | None = None) -> list[str]:
+    """What is wrong with one entry under machines; ``pipelines`` are the whitelisted ones, which each need an image.
+    ``taken`` maps each host id seen so far to the entry that lists it, so that no id names two machines."""
     out = []
     unknown = sorted(str(k) for k in set(machine) - set(MACHINE_KEYS))
     if "image" in unknown:
@@ -106,6 +114,16 @@ def _machine_problems(name: str, machine: dict, specs: dict, pipelines: list[str
     if models is not None and models != ["*"] \
             and not (isinstance(models, list) and all(isinstance(m, str) and intake.HF_ID_RE.fullmatch(m) for m in models)):
         out.append(f"{name}.models must be [\"*\"] or list HuggingFace ids")
+    ids = machine.get("host_ids")
+    if ids is not None:
+        if not isinstance(ids, list) or not ids or len(set(map(str, ids))) != len(ids) \
+                or not all(isinstance(i, str) and HOST_ID_RE.fullmatch(i) for i in ids):
+            out.append(f"{name}.host_ids must list distinct host ids, each the first 16 hex digits (lowercase) of the sha256 "
+                       "of a host name")
+        elif taken is not None:
+            for i in ids:
+                if taken.setdefault(i, name) != name:
+                    out.append(f"{name}.host_ids lists {i}, which {taken[i]}.host_ids lists too")
     gpus = machine.get("gpus")
     if not isinstance(gpus, list) or not gpus or len(set(map(str, gpus))) != len(gpus) \
             or not all(isinstance(g, int) and not isinstance(g, bool) and 0 <= g <= 7 for g in gpus):
@@ -178,11 +196,12 @@ def load_settings(schema: dict, root: Path = REPO_ROOT) -> dict:
     for name in names:
         if not isinstance(machines.get(name), dict):
             problems.append(f"machines.{name} is missing")
+    taken: dict[str, str] = {}
     for name, machine in machines.items():
         if not isinstance(name, str) or not re.fullmatch(specs["machine"]["pattern"], name):
             problems.append(f"machines must be named by SSH aliases, not {name!r}")
         elif isinstance(machine, dict):
-            problems += _machine_problems(f"machines.{name}", machine, specs, pipelines)
+            problems += _machine_problems(f"machines.{name}", machine, specs, pipelines, taken)
         elif name not in names:
             problems.append(f"machines.{name} must hold settings")
     if problems:
@@ -554,35 +573,115 @@ def plan_reason(start: dict, facts: dict) -> tuple[dict | None, str | None]:
     return record, None
 
 
-def _here(here: str, settings: dict) -> str:
-    """Where this run is, for a comment. Only a machine that intake/launch.yml lists is named: AQ_MACHINE can hold a host
-    name, which a comment must never show."""
+def host_id(name: str) -> str:
+    """How intake/launch.yml lists a host name under host_ids: the first 16 hex digits of the sha256 of the name,
+    lowercased and stripped. The repository and the comments hold the id, never the name."""
+    return hashlib.sha256(name.strip().lower().encode("utf-8")).hexdigest()[:16]
+
+
+def host_ids(names: list[str]) -> list[str]:
+    return list(dict.fromkeys(host_id(n) for n in names))
+
+
+def _address(name: str) -> bool:
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
+
+
+def host_names(run: Runner = subprocess.run) -> list[str]:
+    """This host's names, from socket.gethostname(), socket.getfqdn() and `hostname -f` when it answers, lowercased and
+    stripped, each followed by its first label. Loopback names and addresses are left out: other machines have them too."""
+    found = [socket.gethostname(), socket.getfqdn()]
+    try:
+        result = run(["hostname", "-f"], capture_output=True, text=True, timeout=5)
+        if result.returncode == 0:
+            found.append(result.stdout)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    names: list[str] = []
+    for name in found:
+        name = (name or "").strip().lower().rstrip(".")
+        label = name.split(".")[0]
+        if name and label not in LOOPBACK_NAMES and not _address(name):
+            names += [n for n in dict.fromkeys((name, label)) if n not in names]
+    return names
+
+
+def host_machines(settings: dict, names: list[str]) -> list[str]:
+    """The SSH aliases of the machines whose host_ids hold the id of one of ``names``."""
+    ids = set(host_ids(names))
+    return sorted(m for m, s in settings["machines"].items() if isinstance(s, dict) and ids & set(s.get("host_ids") or []))
+
+
+def host_machine(settings: dict, names: list[str] | None = None) -> str | None:
+    """The SSH alias of the one machine whose host_ids hold the id of one of ``names`` (default: ``host_names()``); None
+    when no machine or more than one does."""
+    found = host_machines(settings, host_names() if names is None else names)
+    return found[0] if len(found) == 1 else None
+
+
+def locate(settings: dict, claimed: str = "", names: list[str] | None = None) -> dict:
+    """Where this run is, as ``decide`` takes it: ``{"machine": the SSH alias, or None when no run may start here, "where":
+    how a comment says it}``.
+
+    The machine is the one whose host_ids match this host's names, so a copied or shared checkout cannot move it.
+    ``claimed`` is AQ_MACHINE, which the Automation's instructions read from the checkout's .aq-machine file: only a
+    cross-check, skipped when it is empty or "-". The sentences name aliases and host ids, never a host name."""
+    machine = host_machine(settings, names)
+    if machine is None:
+        names = host_names() if names is None else names
+        found = host_machines(settings, names)
+        if found:
+            where = (f"this run's host names match the host_ids of more than one machine in {intake.LAUNCH_PATH} "
+                     f"({', '.join(found)})")
+        else:
+            where = (f"this run's host name is not listed under any machine's host_ids in {intake.LAUNCH_PATH} (its host "
+                     f"ids: {', '.join(host_ids(names)) or 'none'})")
+        return {"machine": None, "where": where}
+    claimed = (claimed or "").strip()
+    if claimed not in ("", "-", machine):
+        said = claimed if claimed in settings["machines"] else f"a machine that {intake.LAUNCH_PATH} does not list"
+        return {"machine": None, "where": f"the checkout's .aq-machine (or AQ_MACHINE) says {said}, but the host name says "
+                                          f"{machine} (fix or delete a shared or copied .aq-machine: the host name is enough)"}
+    return {"machine": machine, "where": f"this run is on {machine}, found from its host name"}
+
+
+def _here(here: str | dict, settings: dict) -> tuple[str | None, str]:
+    """This run's machine and how a comment says where the run is, from ``here`` as ``decide`` takes it. Only a machine
+    that intake/launch.yml lists is named: an alias given as a string can be a host name, which a comment must never show."""
+    if isinstance(here, dict):
+        return here["machine"], here["where"]
     if here in settings["machines"]:
-        return f"this run is on {here}"
+        return here, f"this run is on {here}"
     if here and here != "-":
-        return "this run is on a machine that intake/launch.yml does not list"
-    return "this run does not know which machine it is on (neither the checkout's .aq-machine file nor AQ_MACHINE names one)"
+        return here, "this run is on a machine that intake/launch.yml does not list"
+    return here, "this run does not know which machine it is on (neither the checkout's .aq-machine file nor AQ_MACHINE names one)"
 
 
-def elsewhere(target: Any, here: str, settings: dict) -> str:
-    """Why a request that fits starts nothing on machine ``here`` (AQ_MACHINE). The request fits, so its Target machine
-    ``target`` is on the whitelist."""
-    return f"{_here(here, settings)}; a run starts only on the machine the request names, {target}"
+def elsewhere(target: Any, here: str | dict, settings: dict) -> str:
+    """Why a request that fits starts nothing where this run is (``here``, as ``decide`` takes it). The request fits, so
+    its Target machine ``target`` is on the whitelist."""
+    return f"{_here(here, settings)[1]}; a run starts only on the machine the request names, {target}"
 
 
-def _elsewhere_reason(values: dict, here: str | None, settings: dict, schema: dict) -> list[str]:
+def _elsewhere_reason(values: dict, here: str | dict | None, settings: dict, schema: dict) -> list[str]:
     """The extra reason of a request that waits while this run is not on its Target machine: an approval in this run's
     conversation cannot run it. The Target machine is issue text, so it is named only when intake/launch.yml lists it."""
     target = values.get("machine")
-    if here is None or here == target:
+    if here is None:
+        return []
+    machine, where = _here(here, settings)
+    if machine == target:
         return []
     there = target if target in settings["machines"] else "the request's Target machine"
-    return [f"{_labels(schema)[0]('machine')}: {_here(here, settings)}, so even an approval here runs nothing; only a run on "
-            f"{there} can"]
+    return [f"{_labels(schema)[0]('machine')}: {where}, so even an approval here runs nothing; only a run on {there} can"]
 
 
 def decide(facts: dict, owners: list[str], settings: dict, schema: dict, database: dbmod.Database,
-           verify: Verifier | None = None, here: str | None = None) -> dict:
+           verify: Verifier | None = None, here: str | dict | None = None) -> dict:
     """``outcome`` is "start", "wait" (an owner's start comment that does not fit the whitelist or names no plan that can
     start) or "none".
 
@@ -593,9 +692,10 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
     record means the plan changed, and nothing starts. ``verify`` raises QuantError with a fixed sentence when it cannot
     rebuild the plan. What the request leaves to the plan, its pipeline and TP, must then fit too (``plan_scope``).
 
-    ``here`` is the SSH alias of the machine this run is on (AQ_MACHINE), and None when the caller does not check it. A
-    request that fits starts only when ``here`` is its Target machine; on another machine nothing starts, and a request
-    that waits gets one more reason, since an approval there cannot run it."""
+    ``here`` is where this run is: what ``locate`` returns, which finds the machine from the host name; an SSH alias
+    the caller found itself; or None when the caller does not check it. A request that fits starts only when that
+    machine is its Target machine; anywhere else, or when ``locate`` found no machine, nothing starts, and a request that
+    waits gets one more reason, since an approval there cannot run it."""
     def result(outcome: str, reasons: list[str], start: dict | None = None, req: dict | None = None, plan: dict | None = None) -> dict:
         return {"outcome": outcome, "reasons": reasons, "comment": start, "request": req, "plan": plan}
 
@@ -650,7 +750,7 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
     late = plan_scope(values, settings, schema, pipeline, rebuilt.get("tp"), record["id"])
     if late:
         return result("wait", late + _elsewhere_reason(values, here, settings, schema), start, req)
-    if here is not None and here != req.get("machine"):
+    if here is not None and _here(here, settings)[0] != req.get("machine"):
         return result("none", [elsewhere(req.get("machine"), here, settings)], start, req)
     out = run_request(req, settings, facts["number"], start, pipeline, rebuilt.get("tp"))
     out.update(action="quantize", revision=record["revision"], plan_id=record["id"], plan_hash=record["hash"])

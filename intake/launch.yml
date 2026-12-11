@@ -54,8 +54,10 @@ whitelist:
     schemes: [keep, fp8_ptpc]
 
 # What a whitelisted run may use on each machine, and what it uses where the request leaves a field
-# empty. A run starts only on the machine the request names: the checkout the run quantizes from
-# holds that SSH alias in the untracked file .aq-machine (or the worker exports AQ_MACHINE).
+# empty. A run starts only on the machine the request names, which launch check finds from the host
+# name through host_ids; the checkout's untracked .aq-machine (or AQ_MACHINE) is only a cross-check.
+#   host_ids      The machine's host names, the FQDN and the short name, as host ids: the first 16 hex
+#                 digits of the sha256 of the lowercased name. `launch host-id` prints them.
 #   gpus          Assign GPU indices to use: the request lists some of these, or none, and then every
 #                 step picks idle GPUs (0% use, at most 5% memory) among these. Every step that uses
 #                 a GPU refuses one that is not idle when it starts.
@@ -74,6 +76,7 @@ whitelist:
 #   port          The GSM8K server's port; eval refuses it when something already listens there.
 machines:
   hjbog1:
+    host_ids: ["a708b5e7136c37cf", "7a4b1d0422cb0249"]
     # GPUs 0-3 belong to another project (the ka28-pd sglang server).
     gpus: [4, 5, 6, 7]
     quant_images:
@@ -93,6 +96,7 @@ machines:
     work_dir: /mnt/md0/yijuchen/agent-quant-work/issue{issue}
     port: 31000
   hjbog2:
+    host_ids: ["d1a97607a56c5762", "30207b5e25681acb"]
     # Any model, and any path under /mnt/md0 or /dev/shm.
     models: ["*"]
     gpus: [0, 1, 2, 3, 4, 5, 6, 7]
