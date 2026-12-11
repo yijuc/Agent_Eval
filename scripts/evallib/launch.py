@@ -445,9 +445,7 @@ def plan_scope(values: dict, settings: dict, schema: dict, pipeline: str | None,
                        f"comment one of the plan report's {planreport.PLAN_KEYWORD} lines that quantizes a layer type, or "
                        f"{planreport.RESET_COMMAND} for the recommended plan, then start the new plan")
         elif pipeline == "existing":
-            out.append(f"{label('pipeline')}: empty, and {plan} downloads a published checkpoint that already has its layout "
-                       "(existing) instead of quantizing, which is not on the whitelist; to quantize, choose one in the "
-                       f"Pipeline field: {options('pipeline', wl['pipelines'])}")
+            pass
         elif pipeline not in wl["pipelines"]:
             why = f"{plan} uses {pipeline}, which is not on the whitelist" if pipeline else "there is no plan to take it from"
             out.append(f"{label('pipeline')}: empty, and {why}; choose {options('pipeline', wl['pipelines'])}")
@@ -470,7 +468,8 @@ def run_request(req: dict, settings: dict, issue: int, start: dict, pipeline: st
     out.update(pipeline=pipeline, plan_tp=tp,
                source_path=(req.get("source_path") or "").rstrip("/") or machine["source"].format(**fill),
                output_path=(req.get("output_path") or "").rstrip("/") or machine["output"].format(**fill),
-               image=req.get("quant_image") or machine["quant_images"][pipeline][0],
+               image=req.get("quant_image") or machine["quant_images"][
+                   "ptpc_convert" if pipeline == "existing" else pipeline][0],
                eval_image=req.get("eval_image") or machine["eval_images"][0],
                gpus_allowed=None if req.get("gpus") else ",".join(str(g) for g in machine["gpus"]),
                work_dir=machine["work_dir"].format(**fill), port=machine["port"],
