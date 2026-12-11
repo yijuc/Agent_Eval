@@ -158,7 +158,9 @@ issue body as it is now and the plan edits up to the start comment, and hashes t
 the recorded commit, it rebuilds the plan with that too. When either hash differs from the plan comment's, nothing starts:
 "Not started: plan 7-1 has changed: ...", with the hash it got. An edit posted after the plan comment changes the plan (the
 workflow has posted a newer plan by then), and so does a changed database or model; the owner starts the newest plan. A
-plan whose pipeline is not the one the request names does not start either.
+plan whose pipeline is not the one the request names does not start either. What the request leaves to the plan is
+checked once the plan rebuilds: with the Pipeline field empty, the plan's pipeline must be on the whitelist, and with no
+TP and no GPUs given, the plan's TP must not need more GPUs than the machine allows; otherwise the run waits.
 
 When the plan rebuilds, the check writes it to `run/plans/<model>-<device>-issue<N>.yml`, and the run uses that file: it
 does not run `recommend`, `plan set` or `plan set-pipeline` again, and its second step `plan hash <plan> --expect <hash>`
@@ -170,8 +172,10 @@ owner's start comment, which names a plan comment, is the review: the check runs
 recommended plan" or "Use a published checkpoint if one fits"; the check still reads it, and a start comment on it waits for
 the approver. The rest of the whitelist applies as before, to the issue body as it is when the check runs.
 
-The issue text never reaches a command: the plan id is digits, the marker fields are hex matched by a strict pattern, the
-plan comment's YAML is not read, and the run's paths, image and port come from `intake/launch.yml`.
+The issue text never reaches a command unchecked: the plan id is digits, the marker fields are hex matched by a strict
+pattern, and the plan comment's YAML is not read. A path from the request reaches a command only when it lies under a
+directory that `intake/launch.yml` allows and holds only letters, digits, `.`, `_`, `-` and `/`; an image only when it
+is one listed there; and the work directory and port always come from that file.
 
 ## Who can start a run
 
@@ -195,23 +199,27 @@ and the check refuses to load the file if the list has an entry.
 ## The launch whitelist
 
 [intake/launch.yml](../intake/launch.yml) lists what a start comment may run without further
-approval. A request fits it when every field has a value from this table:
+approval. A request fits it when every field has a value from this table. "The machine" is the
+request's Target machine, with its settings under `machines` in that file:
 
 | Field | Values that fit |
 |---|---|
 | Model | `Qwen/Qwen3-0.6B-FP8`, matched exactly |
 | Target GPU | MI308X (gfx942) |
 | Target machine | `hjbog1` |
-| Assign GPU indices to use | One or more of 4, 5, 6 and 7. GPUs 0-3 of hjbog1 belong to another project. A request filed before the field was renamed has GPUs to use instead |
-| Pipeline | `ptpc_convert`, `quark_file2file` or `quark_ptq`, chosen in the form |
+| Assign GPU indices to use | Empty, or some of the GPUs the machine allows (`gpus`: 4, 5, 6 and 7 on hjbog1, whose GPUs 0-3 belong to another project). Empty lets every step pick idle GPUs among those. A request filed before the field was renamed has GPUs to use instead |
+| Pipeline | `ptpc_convert`, `quark_file2file` or `quark_ptq`, chosen in the form, or empty: the run then takes the pipeline of the plan the start comment names, which must be one of the three |
 | Validation | GSM8K ticked or not; nothing else ticked |
 | What to do | Recommend a plan and wait for review, the only choice of the form (or "... wait for my review", its wording before); the start comment runs the plan it names |
 | Deployment goal | Any of the four. A request filed before the field has an Objective instead, which may be any of the three |
 | Allowed operations | Download and Run, ticked or not; Upload and the pull request not ticked |
 | HuggingFace repo (only if Upload is checked) | Empty. Filled while Upload is not ticked, it is a reason to wait. With Upload ticked, which waits anyway, anything but `ginsongsong/DeepSeek-V4.1-Flash-FP4PTPC` (`whitelist.upload_repos`, matched exactly) is another reason. An upload still needs yijuchen's confirmation in the conversation of the run |
-| Tensor parallel size | Empty, or the number of GPUs listed |
+| Tensor parallel size | Empty, or the number of GPUs listed; with none listed, at most the number the machine allows. Empty with no GPUs listed, the run uses the TP of the plan report, which must not need more GPUs than the machine allows |
+| Model source path, Model output path | Empty for the machine's default, or a path under one of its `source_dirs` or `output_dirs`, of letters, digits, `.`, `_`, `-` and `/` with no `.` or `..` part |
+| Quantization image | Empty for the machine's default for the run's pipeline, or one of its `quant_images` for that pipeline |
+| GSM8K / eval image | Empty for the machine's default, or one of its `eval_images` |
 | Plan edits | None, or `/quant-plan` comments of an owner for the layers and schemes under `whitelist.plan_edits` (`moe`, `shared_expert`, `attention`, `dense_mlp`; `keep` and `fp8_ptpc`) |
-| Model revision, Scheme preferences, Acceptance criteria, Model source path, Model output path, Quantization image, GSM8K / eval image, Constraints and notes | Empty. A request filed before the path and image fields has Paths on the target machine and Container images instead, which must be empty too |
+| Model revision, Scheme preferences, Acceptance criteria, Constraints and notes | Empty. A request filed before the path and image fields has Paths on the target machine and Container images instead, which must be empty too |
 
 Besides that, the body holds nothing but the form's sections: no text above the first `###`
 heading, no `###` section the form does not have, no line in a checkbox section that is not one of
@@ -221,25 +229,32 @@ form's; one the form dropped, such as Reference checkpoint, or a checkbox it dro
 "Compare tensors with a reference checkpoint", does not, so a request filed with them waits until
 its body is edited.
 
-There is no free-text field in a request that fits. The run takes the values the request may not
-set from `intake/launch.yml`:
+A request that fits has no free text. What it leaves empty, the run takes from the machine's
+settings in `intake/launch.yml`, and what it gives must be allowed there:
 
 | Setting | On hjbog1 |
 |---|---|
-| Source | `/mnt/md0/yijuchen/models/<model name>` |
-| Output | `/mnt/md0/yijuchen/aq/<model name>-mi308x-<pipeline>-issue<N>`; `preflight` refuses an output that exists |
-| Work directory | `/mnt/md0/yijuchen/agent-quant-work/issue<N>` |
-| Image | The MI308X image that the [test plan](ticket-test-plan.md) uses |
-| GSM8K port | 31000; `eval` refuses it when something already listens there |
+| GPUs (`gpus`) | 4, 5, 6 and 7. With none listed, every step picks idle GPUs among them (`GPUS_ALLOWED=4,5,6,7`) |
+| Source (`source`, `source_dirs`) | `/mnt/md0/yijuchen/models/<model name>`; a path given must lie under `/mnt/md0/yijuchen/models` |
+| Output (`output`, `output_dirs`) | `/mnt/md0/yijuchen/aq/<model name>-mi308x-<pipeline>-issue<N>`; a path given must lie under `/mnt/md0/yijuchen/aq`. `preflight` refuses an output that exists |
+| Work directory (`work_dir`) | `/mnt/md0/yijuchen/agent-quant-work/issue<N>` |
+| Quantization image (`quant_images`) | `ptpc_convert`: the MI308X sglang image that the [test plan](ticket-test-plan.md) uses. `quark_file2file` and `quark_ptq`: `aq-quark-test:0.13` |
+| GSM8K image (`eval_images`) | The MI308X sglang image |
+| GSM8K port (`port`) | 31000; `eval` refuses it when something already listens there |
 
-Every step that uses a GPU also refuses one of the listed GPUs that is not idle when the step
-starts. Adding a model, a GPU or a machine is a change to `intake/launch.yml` on `main`; whoever can
-push to `main` decides what runs unattended, so make such changes only in a reviewed commit.
+Every step that uses a GPU also refuses one that is not idle when the step starts, and one outside
+the machine's GPUs. Adding a model, a GPU, an image, a directory or a machine is a change to
+`intake/launch.yml` on `main`, which `launch check` validates: a default must be one of the values
+the same entry allows, and every directory lies under `/mnt/md0`, the only directory the job's
+containers see. Whoever can push to `main` decides what runs unattended, so make such changes only
+in a reviewed commit.
 
-The image has Python 3.10 and torch 2.12, in which amd-quark does not import: 0.11.2 fails on torch
-2.12 and 0.13 needs Python 3.11 or later ([db/tools.yml](../db/tools.yml)). So a `quark_file2file`
-or `quark_ptq` run stops at `preflight`, before any GPU work, until `intake/launch.yml` names an
-image in which amd-quark imports. `ptpc_convert` runs in it.
+The sglang image has Python 3.10 and torch 2.12, in which amd-quark does not import: 0.11.2 fails on
+torch 2.12 and 0.13 needs Python 3.11 or later ([db/tools.yml](../db/tools.yml)). The Quark
+pipelines therefore run in `aq-quark-test:0.13`, the image built from
+[docker/quark.Dockerfile](../docker/quark.Dockerfile), and serve GSM8K in the sglang image. That
+tag exists only on hjbog1 and is in no registry, so another machine builds it before its settings
+name it. No Quark job has run from a start comment yet.
 
 ## The three answers
 
@@ -260,7 +275,7 @@ by yijuc without further approval.
 |---|---|
 | Plan | 7-1 (hash <plan hash>) |
 | Model | Qwen/Qwen3-0.6B-FP8 |
-| Machine | hjbog1, GPUs 4 |
+| Machine | hjbog1, GPUs 4, TP 1 |
 | Pipeline | ptpc_convert |
 | GSM8K | yes |
 
@@ -278,7 +293,10 @@ whitelist. Each reason is a fixed sentence that names a field; the text of the i
 Nothing was run. This request, or its start comment, is outside the launch whitelist in
 intake/launch.yml or names no plan that can start, so it waits for yijuchen:
 
-- Assign GPU indices to use: only GPUs 4, 5, 6, 7 run without approval
+- Assign GPU indices to use: hjbog1 lets a run use only GPUs 4, 5, 6, 7; list some of them, or leave
+  it empty for idle ones among them
+- Model output path: hjbog1 allows only paths under /mnt/md0/yijuchen/aq, of letters, digits, '.',
+  '_', '-' and '/'; empty means /mnt/md0/yijuchen/aq/<model name>-<device>-<pipeline>-issue<issue>
 - Constraints and notes: must be empty
 - The start comment must be the start keyword, then plan and a plan id from the intake-check comment
   (for example plan 7-1), and nothing else
@@ -306,9 +324,12 @@ nobody else edited it. See docs/launching-agent.md.
 
 `launch check` writes the checked plan and prints the commands of the run: the analysis at the
 plan's revision, `plan hash` against the plan's hash, estimate, download at the plan's revision,
-`generate` with the paths and image above, then
+`generate` with the paths and images above, then
 `GPUS=<gpus> ./run.sh preflight`, `min` (for `ptpc_convert` and `quark_file2file`), `quantize`,
-`check`, and `GPUS=<gpus> PORT=31000 ./run.sh eval` when GSM8K is ticked, and last `record`. The
+`check`, and `GPUS=<gpus> TP=<tp> PORT=31000 ./run.sh eval` when GSM8K is ticked, and last `record`.
+When the request lists no GPUs, `GPUS_ALLOWED=4,5,6,7` takes the place of `GPUS=<gpus>`, and each
+step picks idle GPUs among those. `TP` is the TP of the plan report; a job serves with TP 8 when its
+plan records none, which is the case when the request gives neither a TP nor GPUs. The
 eval asks the first 200 GSM8K test questions (gsm8k-200). `generate` fixes that count in the job's
 `env.sh`, so neither the request nor a comment changes it.
 
@@ -363,9 +384,9 @@ The Automation belongs to yijuchen's Cursor account. Where it runs decides what 
     write in and from which `git fetch origin` works without a prompt. The agent uses it wherever
     the worker started the agent, because the jobs' containers see only `/mnt/md0`;
   - `gh auth login` as `yijuc`, with access to read issues and comment on this repository;
-  - Python 3.10 or later with PyYAML, Docker, a ROCm GPU, and the image in `intake/launch.yml`.
-    The CLI does not import under Python 3.9 or earlier, so there `launch check` and `launch reply`
-    post nothing.
+  - Python 3.10 or later with PyYAML, Docker, a ROCm GPU, and the images that `intake/launch.yml`
+    lists for the machine. The CLI does not import under Python 3.9 or earlier, so there
+    `launch check` and `launch reply` post nothing.
 
 Its settings at [cursor.com/automations](https://cursor.com/automations):
 
@@ -478,8 +499,8 @@ does not.
 - An edit of the issue during a run does not change the run, and does not stop it; yijuchen stops a
   run in its conversation.
 - The check does not know which machine the run is on. The commands it prints use the settings that
-  `intake/launch.yml` gives the request's machine (today only hjbog1: its paths, image, port and
-  GPUs 4-7); the run uses them on the machine the Automation runs on, and the "Run started" comment
+  `intake/launch.yml` gives the request's machine (today only hjbog1: its GPUs, paths, images and
+  port); the run uses them on the machine the Automation runs on, and the "Run started" comment
   names the request's machine. Point the Automation only at a machine with that layout, and run a
   worker that serves this repository only on such a machine. The steps there refuse busy GPUs and a
   port in use, and `preflight` refuses a missing image.

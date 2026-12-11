@@ -368,10 +368,12 @@ def flagged(values: dict[str, Any], schema: dict) -> list[str]:
 
 
 def request(values: dict[str, Any], database: dbmod.Database) -> dict[str, Any]:
-    """The checked values the commands use. ``image``, ``work_dir``, ``port``, ``by`` and ``note`` are not request
-    fields: a run started from a comment sets them from intake/launch.yml, and ``issue``, ``plan_id`` and ``plan_hash``
-    from the issue and the plan record its start comment names. ``objective`` is the one the plan is made with: a request
-    filed before the Deployment goal field keeps its Objective, and a goal plans with its GOAL_OBJECTIVES entry.
+    """The checked values the commands use. ``image``, ``gpus_allowed``, ``work_dir``, ``port``, ``by`` and ``note`` are
+    not request fields: a run started from a comment sets them from intake/launch.yml, ``plan_tp`` from its plan, and
+    ``issue``, ``plan_id`` and ``plan_hash`` from the issue and the plan record its start comment names. Such a run also
+    fills empty paths and images with the machine's defaults, and an empty Pipeline with the plan's pipeline.
+    ``objective`` is the one the plan is made with: a request filed before the Deployment goal field keeps its
+    Objective, and a goal plans with its GOAL_OBJECTIVES entry.
     ``source_path`` and ``output_path`` come from the two path fields, or from the "Source:" and "Output:" lines of a
     request filed before them; ``paths`` and ``images`` are the text of the sections such a request has instead of the
     path and image fields."""
@@ -388,8 +390,8 @@ def request(values: dict[str, Any], database: dbmod.Database) -> dict[str, Any]:
         "output_path": values.get("output_path") or given.get("output"), "paths": values.get("paths"),
         "quant_image": values.get("quant_image"), "eval_image": values.get("eval_image"), "images": values.get("images"),
         "allowed": values.get("allowed_ops") or [], "upload_repo": values.get("upload_repo"), "notes": values.get("notes"),
-        "image": None, "work_dir": None, "port": None, "by": None, "note": None, "plan_edits": [],
-        "issue": None, "plan_id": None, "plan_hash": None,
+        "image": None, "gpus_allowed": None, "plan_tp": None, "work_dir": None, "port": None, "by": None, "note": None,
+        "plan_edits": [], "issue": None, "plan_id": None, "plan_hash": None,
     }
 
 
@@ -447,15 +449,21 @@ def commands(req: dict[str, Any]) -> list[dict[str, Any]]:
     output = q(req.get("output_path") or f"{MOUNT}/{short}-{req['device']}")
     steps.append({"where": "host", "needs": "download", "command": f"hf download {q(req['model'])}{revision} --local-dir {source}"})
     job = f"run/{name}-{req['device']}{_issue_suffix(req)}"
+    # The image fields of a request are the agent's to weigh; only a run started from a comment, which sets ``image``,
+    # takes the images as they are.
     flags = (f" --image {q(req['image'])}" if req.get("image") else "") \
+        + (f" --eval-image {q(req['eval_image'])}" if req.get("image") and req.get("eval_image") else "") \
         + (f" --work-dir {q(req['work_dir'])}" if req.get("work_dir") else "")
     steps.append({"where": "local", "needs": None, "command": f"{CLI} generate {plan} --analysis {analysis} --model-path {source} "
                                                               f"--output-path {output} --job-dir {job}{flags}"})
     host = ["preflight"] + (["min"] if req.get("pipeline") in ("ptpc_convert", "quark_file2file") else []) + ["quantize", "check"] \
         + (["eval"] if "gsm8k" in req["validation"] else [])
-    gpus = f"GPUS={req['gpus']} " if req.get("gpus") else ""
+    gpus = f"GPUS={req['gpus']} " if req.get("gpus") else (f"GPUS_ALLOWED={q(req['gpus_allowed'])} " if req.get("gpus_allowed") else "")
+    # The job's TP falls back to 8 when the plan has none; the run's TP is the one its plan report shows.
+    tp = f"TP={int(req['plan_tp'])} " if req.get("plan_tp") else ""
     port = f"PORT={int(req['port'])} " if req.get("port") else ""
-    steps += [{"where": "host", "needs": "run", "command": f"{gpus}{port if step == 'eval' else ''}./run.sh {step}"} for step in host]
+    steps += [{"where": "host", "needs": "run", "command": f"{gpus}{tp + port if step == 'eval' else ''}./run.sh {step}"}
+              for step in host]
     steps.append({"where": "local", "needs": None, "command": f"{CLI} record {job}"})
     return steps
 

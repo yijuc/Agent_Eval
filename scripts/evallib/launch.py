@@ -33,8 +33,11 @@ LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
 REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
 RUN_URL_RE = re.compile(r"https://cursor\.com/agents/[A-Za-z0-9_-]+")
 PLACEHOLDERS = {"model", "device", "pipeline", "issue"}
-FREE_TEXT = ("revision", "preferences", "acceptance", "source_path", "output_path", "paths", "quant_image", "eval_image",
-             "images", "notes")
+# How a reason shows a path template, so that it never repeats a value from the issue.
+SHOWN = {"model": "<model name>", "device": "<device>", "pipeline": "<pipeline>", "issue": "<issue>"}
+FREE_TEXT = ("revision", "preferences", "acceptance", "paths", "images", "notes")
+MACHINE_KEYS = ("gpus", "quant_images", "eval_images", "source_dirs", "output_dirs", "source", "output", "work_dir", "port")
+PLAIN_PATH_RE = re.compile(r"(/[A-Za-z0-9._-]+)+")
 MAX_COMMENT = 60000
 
 QUERY = """
@@ -75,8 +78,61 @@ def _template_problems(name: str, template: Any) -> list[str]:
     return [f"{name} may use only {{{'}, {'.join(sorted(PLACEHOLDERS))}}}"] if used - PLACEHOLDERS else []
 
 
+def plain_path(path: str) -> bool:
+    """An absolute path of letters, digits, '.', '_' and '-' between single slashes, with no . or .. part."""
+    return bool(PLAIN_PATH_RE.fullmatch(path)) and not {".", ".."} & set(path.split("/"))
+
+
+def under(path: str, dirs: list[str]) -> bool:
+    """Whether ``path``, less a trailing slash, is a plain path inside one of ``dirs``."""
+    path = path.rstrip("/")
+    return plain_path(path) and any(path.startswith(d + "/") for d in dirs)
+
+
+def _images(value: Any, spec: dict) -> bool:
+    return isinstance(value, list) and bool(value) and all(isinstance(v, str) and re.fullmatch(spec["pattern"], v) for v in value)
+
+
+def _machine_problems(name: str, machine: dict, specs: dict, pipelines: list[str]) -> list[str]:
+    """What is wrong with one entry under machines; ``pipelines`` are the whitelisted ones, which each need an image."""
+    out = []
+    unknown = sorted(str(k) for k in set(machine) - set(MACHINE_KEYS))
+    if "image" in unknown:
+        out.append(f"{name}.image was split into quant_images, per pipeline, and eval_images")
+    elif unknown:
+        out.append(f"{name} has settings that intake/launch.yml does not use: {', '.join(unknown)}")
+    gpus = machine.get("gpus")
+    if not isinstance(gpus, list) or not gpus or len(set(map(str, gpus))) != len(gpus) \
+            or not all(isinstance(g, int) and not isinstance(g, bool) and 0 <= g <= 7 for g in gpus):
+        out.append(f"{name}.gpus must list distinct GPU indices from 0 to 7")
+    quant, kinds = machine.get("quant_images"), intake.option_values(specs["pipeline"])
+    if not isinstance(quant, dict) or not all(k in kinds and _images(v, specs["quant_image"]) for k, v in quant.items()):
+        out.append(f"{name}.quant_images must map values of the Pipeline field to lists of image names")
+    elif [p for p in pipelines if p not in quant]:
+        out.append(f"{name}.quant_images needs images for {', '.join(p for p in pipelines if p not in quant)}")
+    if not _images(machine.get("eval_images"), specs["eval_image"]):
+        out.append(f"{name}.eval_images must list image names")
+    for key in ("source_dirs", "output_dirs"):
+        dirs = machine.get(key)
+        if not isinstance(dirs, list) or not dirs \
+                or not all(isinstance(d, str) and plain_path(d) and d.startswith(intake.MOUNT + "/") for d in dirs):
+            out.append(f"{name}.{key} must list directories under {intake.MOUNT}, the only directory the job's containers see")
+    for key in ("source", "output", "work_dir"):
+        out += _template_problems(f"{name}.{key}", machine.get(key))
+    for key, dirs in (("source", "source_dirs"), ("output", "output_dirs")):
+        template, inside = machine.get(key), machine.get(dirs)
+        if isinstance(template, str) and isinstance(inside, list) \
+                and not any(isinstance(d, str) and template.startswith(d + "/") for d in inside):
+            out.append(f"{name}.{key} must lie under one of {name}.{dirs}")
+    port = machine.get("port")
+    if not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535:
+        out.append(f"{name}.port must be a port number from 1024 to 65535")
+    return out
+
+
 def load_settings(schema: dict, root: Path = REPO_ROOT) -> dict:
-    """intake/launch.yml, checked against the form: every whitelisted value must be one the form can produce."""
+    """intake/launch.yml, checked against the form: every whitelisted value must be one the form can produce, and each
+    machine's defaults must be values its own settings allow."""
     data = yamlio.load(root / intake.LAUNCH_PATH) or {}
     specs = {f["id"]: f for f in intake.fields(schema)}
     problems: list[str] = []
@@ -105,26 +161,24 @@ def load_settings(schema: dict, root: Path = REPO_ROOT) -> dict:
     repos = whitelist.get("upload_repos")
     if not isinstance(repos, list) or not all(isinstance(r, str) and intake.HF_ID_RE.fullmatch(r) for r in repos):
         problems.append("whitelist.upload_repos must list HuggingFace repository ids")
-    gpus = whitelist.get("gpus")
-    if not isinstance(gpus, list) or not all(isinstance(g, int) and not isinstance(g, bool) and 0 <= g <= 7 for g in gpus):
-        problems.append("whitelist.gpus must list GPU indices from 0 to 7")
+    if "gpus" in whitelist:
+        problems.append("whitelist.gpus moved to machines.<name>.gpus: each machine lists the GPUs a run may use")
     machines = data.get("machines") if isinstance(data.get("machines"), dict) else {}
     names = whitelist.get("machines")
     if not isinstance(names, list) or not all(isinstance(m, str) and re.fullmatch(specs["machine"]["pattern"], m) for m in names):
         problems.append("whitelist.machines must list SSH aliases")
         names = []
+    pipelines = [p for p in whitelist.get("pipelines") or [] if isinstance(p, str)]
     for name in names:
-        machine = machines.get(name)
-        if not isinstance(machine, dict):
+        if not isinstance(machines.get(name), dict):
             problems.append(f"machines.{name} is missing")
-            continue
-        if not isinstance(machine.get("image"), str) or not machine["image"] or any(c.isspace() for c in machine["image"]):
-            problems.append(f"machines.{name}.image must be one image name")
-        for key in ("source", "output", "work_dir"):
-            problems += _template_problems(f"machines.{name}.{key}", machine.get(key))
-        port = machine.get("port")
-        if not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535:
-            problems.append(f"machines.{name}.port must be a port number from 1024 to 65535")
+    for name, machine in machines.items():
+        if not isinstance(name, str) or not re.fullmatch(specs["machine"]["pattern"], name):
+            problems.append(f"machines must be named by SSH aliases, not {name!r}")
+        elif isinstance(machine, dict):
+            problems += _machine_problems(f"machines.{name}", machine, specs, pipelines)
+        elif name not in names:
+            problems.append(f"machines.{name} must hold settings")
     if problems:
         raise QuantError(f"{intake.LAUNCH_PATH}: " + "; ".join(problems))
     return data
@@ -252,10 +306,9 @@ def layout_reasons(body: str, schema: dict) -> list[str]:
     return out
 
 
-def scope(body: str, values: dict, settings: dict, schema: dict) -> list[str]:
-    """Why a request that passes the check does not fit the launch whitelist; empty when it fits."""
+def _labels(schema: dict) -> tuple[Callable[[str], str], Callable[[str, list], str]]:
+    """A field's label, and the form's option texts for a list of its values."""
     specs = {f["id"]: f for f in intake.fields(schema)}
-    wl = settings["whitelist"]
 
     def label(fid: str) -> str:
         return specs[fid]["label"]
@@ -264,25 +317,67 @@ def scope(body: str, values: dict, settings: dict, schema: dict) -> list[str]:
         spec = specs[fid]
         return "; ".join(spec["options"][intake.option_values(spec).index(v)] for v in allowed) or "none"
 
+    return label, options
+
+
+def machine_settings(values: dict, settings: dict) -> dict | None:
+    """The intake/launch.yml settings of the request's Target machine, when the whitelist has it."""
+    name = values.get("machine")
+    return settings["machines"].get(name) if name in settings["whitelist"]["machines"] else None
+
+
+def _gpu_list(machine: dict) -> str:
+    return ", ".join(str(g) for g in machine["gpus"])
+
+
+def _quant_image_reasons(values: dict, machine: dict, pipeline: str, label: Callable[[str], str]) -> list[str]:
+    images = machine["quant_images"].get(pipeline) or []
+    if values.get("quant_image") and values["quant_image"] not in images:
+        return [f"{label('quant_image')}: for {pipeline}, {values['machine']} allows only {'; '.join(images) or 'no image'}"
+                + (f"; empty means {images[0]}" if images else "")]
+    return []
+
+
+def scope(body: str, values: dict, settings: dict, schema: dict) -> list[str]:
+    """Why a request that passes the check does not fit the launch whitelist; empty when it fits as far as the request
+    shows. What the request leaves to the plan, the pipeline and the TP, is checked by ``plan_scope``."""
+    wl = settings["whitelist"]
+    label, options = _labels(schema)
     out = layout_reasons(body, schema)
     if values.get("model") not in wl["models"]:
         out.append(f"{label('model')}: not on the whitelist ({'; '.join(wl['models'])})")
     goal = ("objective", "objectives") if values.get("objective") else ("goal", "goals")
-    for fid, key in (("device", "devices"), goal, ("action", "actions"), ("pipeline", "pipelines")):
+    for fid, key in (("device", "devices"), goal, ("action", "actions")):
         if values.get(fid) not in wl[key]:
             out.append(f"{label(fid)}: {'empty' if not values.get(fid) else 'not on the whitelist'}; choose {options(fid, wl[key])}")
-    if values.get("machine") not in wl["machines"]:
+    if values.get("pipeline") and values["pipeline"] not in wl["pipelines"]:
+        out.append(f"{label('pipeline')}: not on the whitelist; choose {options('pipeline', wl['pipelines'])}, "
+                   "or leave it empty for the plan's")
+    machine = machine_settings(values, settings)
+    if machine is None:
         out.append(f"{label('machine')}: not on the whitelist ({'; '.join(wl['machines'])})")
-    gpus = [int(g) for g in values["gpus"].split(",")] if values.get("gpus") else []
-    allowed_gpus = ", ".join(str(g) for g in wl["gpus"])
-    if not gpus:
-        out.append(f"{label('gpus')}: empty; list one or more of GPUs {allowed_gpus}")
-    elif not set(gpus) <= set(wl["gpus"]):
-        out.append(f"{label('gpus')}: only GPUs {allowed_gpus} run without approval")
-    elif len(set(gpus)) != len(gpus):
-        out.append(f"{label('gpus')}: lists a GPU more than once")
-    elif values.get("tp") and int(values["tp"]) != len(gpus):
-        out.append(f"{label('tp')}: leave it empty or give the number of GPUs listed")
+    else:
+        name, allowed = values["machine"], _gpu_list(machine)
+        gpus = [int(g) for g in values["gpus"].split(",")] if values.get("gpus") else []
+        tp = int(values["tp"]) if values.get("tp") else None
+        if not set(gpus) <= set(machine["gpus"]):
+            out.append(f"{label('gpus')}: {name} lets a run use only GPUs {allowed}; list some of them, or leave it empty "
+                       "for idle ones among them")
+        elif len(set(gpus)) != len(gpus):
+            out.append(f"{label('gpus')}: lists a GPU more than once")
+        elif tp and gpus and tp != len(gpus):
+            out.append(f"{label('tp')}: leave it empty or give the number of GPUs listed")
+        elif tp and tp > len(machine["gpus"]):
+            out.append(f"{label('tp')}: {name} lets a run use {len(machine['gpus'])} GPU(s) ({allowed})")
+        for fid, key, dirs in (("source_path", "source", "source_dirs"), ("output_path", "output", "output_dirs")):
+            if values.get(fid) and not under(values[fid], machine[dirs]):
+                out.append(f"{label(fid)}: {name} allows only paths under {'; '.join(machine[dirs])}, of letters, digits, "
+                           f"'.', '_', '-' and '/'; empty means {machine[key].format(**SHOWN)}")
+        images = machine["eval_images"]
+        if values.get("eval_image") and values["eval_image"] not in images:
+            out.append(f"{label('eval_image')}: {name} allows only {'; '.join(images)}; empty means {images[0]}")
+        if values.get("pipeline") in wl["pipelines"]:
+            out += _quant_image_reasons(values, machine, values["pipeline"], label)
     for fid, key in (("validation", "validation"), ("allowed_ops", "allowed_ops")):
         if not set(values.get(fid) or []) <= set(wl[key]):
             out.append(f"{label(fid)}: only these may be ticked: {options(fid, wl[key])}")
@@ -298,13 +393,42 @@ def scope(body: str, values: dict, settings: dict, schema: dict) -> list[str]:
     return out
 
 
-def run_request(req: dict, settings: dict, issue: int, start: dict) -> dict:
-    """The request with what a whitelisted run takes from intake/launch.yml: paths, image, work directory and port."""
+def plan_scope(values: dict, settings: dict, schema: dict, pipeline: str | None, tp: int | None) -> list[str]:
+    """Why the run of a plan with ``pipeline`` and TP ``tp`` does not fit the whitelist, for what the request leaves to the
+    plan: with the Pipeline field empty, the plan's pipeline and the Quantization image it needs, and with Tensor parallel
+    size and the GPU field empty, how many GPUs the TP needs. ``pipeline`` is None when there is no plan, and ``tp`` when
+    the plan's TP is not known."""
+    wl = settings["whitelist"]
+    label, options = _labels(schema)
+    machine = machine_settings(values, settings)
+    out = []
+    if not values.get("pipeline"):
+        if pipeline not in wl["pipelines"]:
+            why = f"the plan uses {pipeline}, which is not on the whitelist" if pipeline else "there is no plan to take it from"
+            out.append(f"{label('pipeline')}: empty, and {why}; choose {options('pipeline', wl['pipelines'])}")
+        elif machine:
+            out += _quant_image_reasons(values, machine, pipeline, label)
+    if machine and tp and not values.get("tp") and not values.get("gpus") and tp > len(machine["gpus"]):
+        out.append(f"{label('tp')}: empty, and the plan's TP {int(tp)} needs more GPUs than {values['machine']} lets a run use "
+                   f"({_gpu_list(machine)}); give a smaller size, or edit the plan")
+    return out
+
+
+def run_request(req: dict, settings: dict, issue: int, start: dict, pipeline: str | None = None, tp: int | None = None) -> dict:
+    """The request with what a whitelisted run takes from intake/launch.yml where the request leaves it empty: the paths,
+    the images, the GPUs the steps pick from (``gpus_allowed``), and the work directory and port. ``pipeline`` and ``tp``
+    are the plan's (``plan_tp``); the Pipeline field, when given, is the same pipeline."""
     machine = settings["machines"][req["machine"]]
-    fill = {"model": req["model"].split("/")[-1], "device": req["device"], "pipeline": req["pipeline"], "issue": int(issue)}
+    pipeline = req.get("pipeline") or pipeline
+    fill = {"model": req["model"].split("/")[-1], "device": req["device"], "pipeline": pipeline, "issue": int(issue)}
     out = dict(req)
-    out.update(source_path=machine["source"].format(**fill), output_path=machine["output"].format(**fill),
-               image=machine["image"], work_dir=machine["work_dir"].format(**fill), port=machine["port"],
+    out.update(pipeline=pipeline, plan_tp=tp,
+               source_path=(req.get("source_path") or "").rstrip("/") or machine["source"].format(**fill),
+               output_path=(req.get("output_path") or "").rstrip("/") or machine["output"].format(**fill),
+               image=req.get("quant_image") or machine["quant_images"][pipeline][0],
+               eval_image=req.get("eval_image") or machine["eval_images"][0],
+               gpus_allowed=None if req.get("gpus") else ",".join(str(g) for g in machine["gpus"]),
+               work_dir=machine["work_dir"].format(**fill), port=machine["port"],
                by=start["author"], note=f"start comment {start['id']} on issue #{int(issue)}")
     return out
 
@@ -393,9 +517,10 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
 
     A start comment names a plan record (``/run-quant plan 7-2``). Once everything else fits, ``verify(record, req)``
     rebuilds that plan from the record's inputs and the plan edits up to the start comment and returns
-    ``{"hash", "current_hash", "plan"}``: the hash with the database of the record's commit, the hash with the database of
-    this checkout, and the plan to run. Either hash differing from the record means the plan changed, and nothing starts.
-    ``verify`` raises QuantError with a fixed sentence when it cannot rebuild the plan."""
+    ``{"hash", "current_hash", "plan", "tp"}``: the hash with the database of the record's commit, the hash with the
+    database of this checkout, the plan to run, and the TP its report shows (optional). Either hash differing from the
+    record means the plan changed, and nothing starts. ``verify`` raises QuantError with a fixed sentence when it cannot
+    rebuild the plan. What the request leaves to the plan, its pipeline and TP, must then fit too (``plan_scope``)."""
     def result(outcome: str, reasons: list[str], start: dict | None = None, req: dict | None = None, plan: dict | None = None) -> dict:
         return {"outcome": outcome, "reasons": reasons, "comment": start, "request": req, "plan": plan}
 
@@ -447,7 +572,10 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
     if req.get("pipeline") and pipeline != req["pipeline"]:
         return result("none", [f"plan {record['id']} cannot use the pipeline the request names ({req['pipeline']}); change a "
                                "layer type or the Pipeline field, then start the new plan"], start, req)
-    out = run_request(req, settings, facts["number"], start)
+    late = plan_scope(values, settings, schema, pipeline, rebuilt.get("tp"))
+    if late:
+        return result("wait", late, start, req)
+    out = run_request(req, settings, facts["number"], start, pipeline, rebuilt.get("tp"))
     out.update(action="quantize", revision=record["revision"], plan_id=record["id"], plan_hash=record["hash"])
     return result("start", [], start, out, rebuilt["plan"])
 
@@ -489,7 +617,13 @@ def _edits(req: dict) -> str:
 
 
 def _gpus(req: dict) -> str:
-    return ", ".join(req["gpus"].split(","))
+    if req.get("gpus"):
+        return "GPUs " + ", ".join(req["gpus"].split(","))
+    return "idle GPUs among " + ", ".join((req.get("gpus_allowed") or "").split(","))
+
+
+def _tp(req: dict) -> str:
+    return f", TP {int(req['plan_tp'])}" if req.get("plan_tp") else ""
 
 
 def render(decision: dict, settings: dict, run_url: str = "") -> str:
@@ -514,7 +648,7 @@ def render(decision: dict, settings: dict, run_url: str = "") -> str:
                   f"The request fits the launch whitelist in {intake.LAUNCH_PATH}, so this run started on the start "
                   f"comment by {start['author']} without further approval.", "",
                   "| | |", "|---|---|", f"| Plan | {req['plan_id']} (hash {req['plan_hash']}) |", f"| Model | {req['model']} |",
-                  f"| Machine | {req['machine']}, GPUs {_gpus(req)} |",
+                  f"| Machine | {req['machine']}, {_gpus(req)}{_tp(req)} |",
                   f"| Pipeline | {req['pipeline']} |", f"| GSM8K | {'yes' if 'gsm8k' in req['validation'] else 'no'} |",
                   *([f"| Plan edits | {_edits(req)} |"] if req.get("plan_edits") else []), "",
                   "Progress and results follow as comments from this run. Edits to the issue from now on do not change "
@@ -533,8 +667,9 @@ def summary(decision: dict, settings: dict) -> list[str]:
                 + ["Run nothing for this request: no download, no job, no GPU, no other machine."])
     req = decision["request"]
     plan_note = f", plan edits {_edits(req)}" if req.get("plan_edits") else ""
-    return [f"Start: plan {req['plan_id']} (hash {req['plan_hash']}), {req['model']} on {req['machine']} GPUs {_gpus(req)}, pipeline {req['pipeline']}, GSM8K "
-            f"{'yes' if 'gsm8k' in req['validation'] else 'no'}{plan_note}; start comment {start['id']} by {start['author']}."]
+    return [f"Start: plan {req['plan_id']} (hash {req['plan_hash']}), {req['model']} on {req['machine']} {_gpus(req)}{_tp(req)}, "
+            f"pipeline {req['pipeline']}, GSM8K {'yes' if 'gsm8k' in req['validation'] else 'no'}{plan_note}; "
+            f"start comment {start['id']} by {start['author']}."]
 
 
 PREVIEW_TEXT = {
