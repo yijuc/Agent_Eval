@@ -309,6 +309,12 @@ def layout_reasons(body: str, schema: dict) -> list[str]:
     return out
 
 
+def _listed(items: list, word: str = "or") -> str:
+    """``items`` in a sentence: "a", "a or b", "a, b or c"; "none" for no items."""
+    items = [str(i) for i in items]
+    return f"{', '.join(items[:-1])} {word} {items[-1]}" if len(items) > 1 else (items[0] if items else "none")
+
+
 def _labels(schema: dict) -> tuple[Callable[[str], str], Callable[[str, list], str]]:
     """A field's label, and the form's option texts for a list of its values."""
     specs = {f["id"]: f for f in intake.fields(schema)}
@@ -348,7 +354,7 @@ def scope(body: str, values: dict, settings: dict, schema: dict) -> list[str]:
     label, options = _labels(schema)
     out = layout_reasons(body, schema)
     if values.get("model") not in wl["models"]:
-        out.append(f"{label('model')}: not on the whitelist ({'; '.join(wl['models'])})")
+        out.append(f"{label('model')}: not on the whitelist, which has only {_listed(wl['models'], 'and')}")
     goal = ("objective", "objectives") if values.get("objective") else ("goal", "goals")
     for fid, key in (("device", "devices"), goal, ("action", "actions")):
         if values.get(fid) not in wl[key]:
@@ -358,7 +364,7 @@ def scope(body: str, values: dict, settings: dict, schema: dict) -> list[str]:
                    "or leave it empty for the plan's")
     machine = machine_settings(values, settings)
     if machine is None:
-        out.append(f"{label('machine')}: not on the whitelist ({'; '.join(wl['machines'])})")
+        out.append(f"{label('machine')}: not on the whitelist, which has only {_listed(wl['machines'], 'and')}")
     else:
         name, allowed = values["machine"], _gpu_list(machine)
         gpus = [int(g) for g in values["gpus"].split(",")] if values.get("gpus") else []

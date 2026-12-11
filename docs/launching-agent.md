@@ -204,7 +204,7 @@ request's Target machine, with its settings under `machines` in that file:
 
 | Field | Values that fit |
 |---|---|
-| Model | `Qwen/Qwen3-0.6B-FP8`, matched exactly |
+| Model | `Qwen/Qwen3-0.6B-FP8` or `deepseek-ai/DeepSeek-V4.1-Flash-1017`, matched exactly |
 | Target GPU | MI308X (gfx942) |
 | Target machine | `hjbog1` or `hjbog2`. A run starts only on that machine ([What a run that starts does](#what-a-run-that-starts-does)) |
 | Assign GPU indices to use | Empty, or some of the GPUs the machine allows (`gpus`: 4, 5, 6 and 7 on hjbog1, whose GPUs 0-3 belong to another project; 0 to 7 on hjbog2). Empty lets every step pick idle GPUs among those. A request filed before the field was renamed has GPUs to use instead |
