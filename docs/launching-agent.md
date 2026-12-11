@@ -65,9 +65,11 @@ the first line and names this issue. The plan for the report and the plan commen
 way the launch check builds it: `recommend` for the request's device, objective (the one its Deployment goal plans with, or
 the Objective of a request filed before that field) and TP (the request's TP, else the number of GPUs it lists), then the
 plan edits, then the request's pipeline. With the Pipeline field empty, a plan whose layout is exactly that of a confirmed
-database result with a published checkpoint, which `recommend` would download (pipeline `existing`), takes the pipeline that
-makes that checkpoint instead, because a run started from a comment quantizes: `ptpc_convert` for
-`dsv41-flash-1017-fp4ptpc-mi308x`. The download stays in the plan YAML as the alternative. The goal itself is not part of the
+database result with a published checkpoint, which `recommend` would download (pipeline `existing`), keeps that download
+when the request ticks Download under Allowed operations. Without Download it takes the pipeline that makes that
+checkpoint instead, `ptpc_convert` for `dsv41-flash-1017-fp4ptpc-mi308x`, and the download stays in the plan YAML as the
+alternative. A pipeline the request names always wins, so a request that names `ptpc_convert` never downloads the
+checkpoint. The goal itself is not part of the
 plan, so it does not change the hash. The model is
 analyzed from the files of its Hub repository only, never with a local transformers install, so the
 workflow and the run get the same plan, wherever the run is.
