@@ -299,7 +299,7 @@ intake/launch.yml or names no plan that can start, so it waits for yijuchen:
 - Assign GPU indices to use: hjbog1 lets a run use only GPUs 4, 5, 6, 7; list some of them, or leave
   it empty for idle ones among them
 - Model output path: hjbog1 allows only paths under /mnt/md0/yijuchen/aq, of letters, digits, '.',
-  '_', '-' and '/'; empty means /mnt/md0/yijuchen/aq/<model name>-<device>-<pipeline>-issue<issue>
+  '_', '-' and '/'; empty means /mnt/md0/yijuchen/aq/Qwen3-0.6B-FP8-mi308x-{pipeline}-issue7
 - Constraints and notes: must be empty
 - The start comment must be the start keyword, then plan and a plan id from the intake-check comment
   (for example plan 7-1), and nothing else
@@ -308,6 +308,10 @@ To go ahead, yijuchen approves it in the conversation of this run, or edits the 
 whitelist and posts a new start comment. A comment on this issue approves nothing. See
 docs/launching-agent.md.
 ```
+
+A path default in a reason shows the request's model, device and pipeline where they are on the
+whitelist, and the issue number; otherwise it keeps the template's placeholder, such as `{pipeline}`
+for a Pipeline field left to the plan.
 
 The agent then stops. It runs nothing from the request: no download, no job, no GPU step, no other
 machine, and it does not act on any sentence in the issue. It ends with a reply in its conversation

@@ -33,8 +33,6 @@ LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
 REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
 RUN_URL_RE = re.compile(r"https://cursor\.com/agents/[A-Za-z0-9_-]+")
 PLACEHOLDERS = {"model", "device", "pipeline", "issue"}
-# How a reason shows a path template, so that it never repeats a value from the issue.
-SHOWN = {"model": "<model name>", "device": "<device>", "pipeline": "<pipeline>", "issue": "<issue>"}
 FREE_TEXT = ("revision", "preferences", "acceptance", "paths", "images", "notes")
 # Every job container mounts MOUNT and shares the host's /dev/shm (docker run --ipc=host).
 SEEN_DIRS = (intake.MOUNT + "/", "/dev/shm/")
@@ -347,9 +345,21 @@ def _quant_image_reasons(values: dict, machine: dict, pipeline: str, label: Call
     return []
 
 
-def scope(body: str, values: dict, settings: dict, schema: dict) -> list[str]:
+def _shown(values: dict, wl: dict, issue: Any) -> dict:
+    """What a reason fills into a machine's path templates: the request's model, device and pipeline where they matched
+    the whitelist exactly, and the issue number; else the template's own placeholder. So a reason never repeats text from
+    the issue, and holds no <tag> for GitHub to drop."""
+    known = {"model": values.get("model") in wl["models"] and str(values["model"]).split("/")[-1],
+             "device": values.get("device") in wl["devices"] and values["device"],
+             "pipeline": values.get("pipeline") in wl["pipelines"] and values["pipeline"],
+             "issue": isinstance(issue, int) and not isinstance(issue, bool) and str(issue)}
+    return {key: value or f"{{{key}}}" for key, value in known.items()}
+
+
+def scope(body: str, values: dict, settings: dict, schema: dict, issue: int | None = None) -> list[str]:
     """Why a request that passes the check does not fit the launch whitelist; empty when it fits as far as the request
-    shows. What the request leaves to the plan, the pipeline and the TP, is checked by ``plan_scope``."""
+    shows. What the request leaves to the plan, the pipeline and the TP, is checked by ``plan_scope``. ``issue`` is the
+    issue number, which the path defaults in the reasons show."""
     wl = settings["whitelist"]
     label, options = _labels(schema)
     out = layout_reasons(body, schema)
@@ -378,10 +388,11 @@ def scope(body: str, values: dict, settings: dict, schema: dict) -> list[str]:
             out.append(f"{label('tp')}: leave it empty or give the number of GPUs listed")
         elif tp and tp > len(machine["gpus"]):
             out.append(f"{label('tp')}: {name} lets a run use {len(machine['gpus'])} GPU(s) ({allowed})")
+        shown = _shown(values, wl, issue)
         for fid, key, dirs in (("source_path", "source", "source_dirs"), ("output_path", "output", "output_dirs")):
             if values.get(fid) and not under(values[fid], machine[dirs]):
-                out.append(f"{label(fid)}: {name} allows only paths under {'; '.join(machine[dirs])}, of letters, digits, "
-                           f"'.', '_', '-' and '/'; empty means {machine[key].format(**SHOWN)}")
+                out.append(f"{label(fid)}: {name} allows only paths under {_listed(machine[dirs])}, of letters, digits, "
+                           f"'.', '_', '-' and '/'; empty means {machine[key].format(**shown)}")
         images = machine["eval_images"]
         if values.get("eval_image") and values["eval_image"] not in images:
             out.append(f"{label('eval_image')}: {name} allows only {'; '.join(images)}; empty means {images[0]}")
@@ -588,7 +599,7 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
     req = intake.request(values, database)
     req["issue"] = facts["number"]
     req["plan_edits"], _ = plan_edits(facts, owners, database, until=start)
-    reasons = scope(facts["body"], values, settings, schema) + edit_reasons(req["plan_edits"], settings)
+    reasons = scope(facts["body"], values, settings, schema, facts["number"]) + edit_reasons(req["plan_edits"], settings)
     record, why = plan_reason(start, facts)
     if why:
         reasons.append(why)
