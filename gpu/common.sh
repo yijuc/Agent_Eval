@@ -4,7 +4,8 @@
 aq_die() { echo "error: $*" >&2; exit 1; }
 aq_warn() { echo "warning: $*" >&2; }
 
-# Idle GPU ids (use 0% and VRAM <= 5%), highest first, one per line.
+# Idle GPU ids (use 0% and VRAM <= 5%), highest first, one per line. With GPUS_ALLOWED set to
+# comma-separated ids only those count, so no step picks a GPU outside them.
 aq_idle_gpus() {
   rocm-smi --showuse --showmemuse --json 2>/dev/null | python3 -c '
 import json, re, sys
@@ -12,6 +13,7 @@ try:
     data = json.load(sys.stdin)
 except Exception:
     sys.exit()
+allowed = set(int(x) for x in re.findall(r"\d+", sys.argv[1])) if sys.argv[1].strip() else None
 def num(info, keys):
     for k, v in info.items():
         if any(s in k for s in keys):
@@ -21,18 +23,29 @@ def num(info, keys):
 idle = []
 for card, info in data.items():
     m = re.search(r"\d+", card)
-    if m and num(info, ["GPU use"]) == 0 and num(info, ["VRAM", "Memory Allocated"]) <= 5:
+    if m and (allowed is None or int(m.group()) in allowed) and num(info, ["GPU use"]) == 0 \
+            and num(info, ["VRAM", "Memory Allocated"]) <= 5:
         idle.append(int(m.group()))
 for gid in sorted(idle, reverse=True):
     print(gid)
-'
+' "${GPUS_ALLOWED:-}"
 }
 
-# aq_need_idle IDS: every GPU in the comma-separated IDS is idle, or stop. A shared host's busy GPU
-# belongs to someone else's job; AQ_ALLOW_BUSY_GPUS=1 skips the check.
+# aq_need_idle IDS: every GPU in the comma-separated IDS is idle and, with GPUS_ALLOWED set, one of
+# those, or stop. A shared host's busy GPU belongs to someone else's job; AQ_ALLOW_BUSY_GPUS=1 skips
+# the idle check but not GPUS_ALLOWED.
 aq_need_idle() {
+  local idle gpu allowed="${GPUS_ALLOWED:-}"
+  allowed=",${allowed// /},"
+  for gpu in ${1//,/ }; do
+    if [ -n "${GPUS_ALLOWED:-}" ]; then
+      case "$allowed" in
+        *",$gpu,"*) ;;
+        *) aq_die "GPU $gpu is not one of GPUS_ALLOWED ($GPUS_ALLOWED)" ;;
+      esac
+    fi
+  done
   [ -z "${AQ_ALLOW_BUSY_GPUS:-}" ] || return 0
-  local idle gpu
   idle=",$(aq_idle_gpus | paste -sd, -),"
   for gpu in ${1//,/ }; do
     case "$idle" in
@@ -42,13 +55,14 @@ aq_need_idle() {
   done
 }
 
-# Comma-separated list of N idle GPUs, or fail.
+# Comma-separated list of N idle GPUs (among GPUS_ALLOWED when set), or fail. Assign the result on a
+# line of its own: set -e does not stop on a failed command substitution inside another command.
 aq_pick_gpus() {
   local n="$1" ids
   ids="$(aq_idle_gpus | head -n "$n" | sort -n | paste -sd, -)"
   local got
   got="$(echo "$ids" | tr ',' '\n' | grep -c . || true)"
-  [ "$got" -ge "$n" ] || aq_die "need $n idle GPU(s), found $got (${ids:-none}); wait until enough GPUs are idle"
+  [ "$got" -ge "$n" ] || aq_die "need $n idle GPU(s)${GPUS_ALLOWED:+ among GPUS_ALLOWED=$GPUS_ALLOWED}, found $got (${ids:-none}); wait until enough GPUs are idle"
   echo "$ids"
 }
 
