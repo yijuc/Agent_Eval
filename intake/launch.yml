@@ -8,7 +8,9 @@
 # before the path and image fields). The body may hold nothing but the form's sections, and the
 # start comment nothing but the start keyword and the plan it names.
 # A request that does not fit waits for the approver: the agent says so on the issue and runs
-# nothing.
+# nothing. An owner's force start (`/run-quant-force plan <issue>-<n>`) skips only the soft items:
+# the model lists, source_dirs and output_dirs (for a plain path under /mnt/md0 or /dev/shm), the
+# pipeline and image lists, Constraints and notes, and plan_edits (docs/launching-agent.md).
 #
 # Whoever can change this file on main decides what runs unattended on these machines. Change it
 # only in a reviewed commit.

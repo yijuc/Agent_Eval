@@ -31,7 +31,10 @@ DATE_KEYS = ("created", "date")
 MARKER_RE = re.compile(rf"<!-- {TAG} id=(\d+)-(\d+) hash=([0-9a-f]{{{HASH_LEN}}}) body=([0-9a-f]{{{HASH_LEN}}}) "
                        r"db=([0-9a-f]{40}|unknown) revision=([0-9a-f]{40}|unknown) -->")
 START_KEYWORD = "/run-quant"
-START_RE = re.compile(rf"{re.escape(START_KEYWORD)} plan (\d+)-(\d+)", re.I)
+# The start comment that skips the soft items of the launch whitelist (docs/launching-agent.md). It contains START_KEYWORD,
+# so whatever refuses or makes inert the start keyword covers it too.
+FORCE_KEYWORD = f"{START_KEYWORD}-force"
+START_RE = re.compile(rf"{re.escape(START_KEYWORD)}(-force)? plan (\d+)-(\d+)", re.I)
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 TEXT = {
@@ -105,10 +108,26 @@ def start_comment(plan_id: str) -> str:
     return f"{START_KEYWORD} plan {plan_id}"
 
 
+def force_comment(plan_id: str) -> str:
+    """The force start comment that names a plan id, as an owner writes it."""
+    return f"{FORCE_KEYWORD} plan {plan_id}"
+
+
+def _start_match(text: str) -> re.Match | None:
+    return START_RE.fullmatch((text or "").replace("\r\n", "\n").strip())
+
+
 def parse_start(text: str) -> tuple[int, int] | None:
-    """(issue, sequence) of a start comment that is exactly ``/run-quant plan <issue>-<n>``, else None."""
-    match = START_RE.fullmatch((text or "").replace("\r\n", "\n").strip())
-    return (int(match.group(1)), int(match.group(2))) if match else None
+    """(issue, sequence) of a start comment that is exactly ``/run-quant plan <issue>-<n>`` or
+    ``/run-quant-force plan <issue>-<n>``, else None."""
+    match = _start_match(text)
+    return (int(match.group(2)), int(match.group(3))) if match else None
+
+
+def forced(text: str) -> bool:
+    """Whether a start comment is exactly ``/run-quant-force plan <issue>-<n>``, a force start."""
+    match = _start_match(text)
+    return bool(match and match.group(1))
 
 
 def db_commit(root: Path = REPO_ROOT) -> str:

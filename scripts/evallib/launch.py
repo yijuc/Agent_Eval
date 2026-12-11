@@ -25,11 +25,15 @@ from . import intake, l10n, planrecord, planreport, yamlio
 from .common import REPO_ROOT, QuantError
 
 START_KEYWORD = planrecord.START_KEYWORD
-# Words that start an agent when a comment contains them; no comment a run posts may contain one.
+FORCE_KEYWORD = planrecord.FORCE_KEYWORD
+# Words that start an agent when a comment contains them; no comment a run posts may contain one. FORCE_KEYWORD contains
+# START_KEYWORD.
 TRIGGER_WORDS = (START_KEYWORD, "@cursor", "@codex", "@claude")
-# The start comment the intake-check comments write in backticks for an owner to copy. github-actions[bot] posts them, and
-# neither the Automation nor the launch check counts a bot's comment.
-COPY_START_RE = re.compile(rf"`{re.escape(START_KEYWORD)} plan \d+-\d+`")
+# The start comments the intake-check comments write in backticks for an owner to copy, plain or force. github-actions[bot]
+# posts them, and neither the Automation nor the launch check counts a bot's comment.
+COPY_START_RE = re.compile(rf"`{re.escape(START_KEYWORD)}(?:-force)? plan \d+-\d+`")
+SOFT_ITEMS = ("the model list, the machine's source and output directories (for a plain path under /mnt/md0 or /dev/shm), "
+              "the pipeline and image lists, Constraints and notes, and plan edits")
 ANSWER_TAG = "agent-quant:launch"
 ANSWER_RE = re.compile(r"<!-- agent-quant:launch answered=(\d+) -->")
 LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
@@ -63,6 +67,13 @@ query($owner: String!, $name: String!, $number: Int!) {
 
 Runner = Callable[..., subprocess.CompletedProcess]
 Verifier = Callable[[dict, dict], dict]
+
+
+class Soft(str):
+    """A reason that a force start skips (SOFT_ITEMS): the model is not on the model list; a path lies outside the
+    machine's source_dirs or output_dirs but is a plain path under /mnt/md0 or /dev/shm; a pipeline or an image is not on
+    its list; Constraints and notes is not empty; a plan edit is not on whitelist.plan_edits. Every other reason holds a
+    force start as it holds any start."""
 
 
 def load_owners(root: Path = REPO_ROOT) -> list[str]:
@@ -364,8 +375,11 @@ def _gpu_list(machine: dict) -> str:
 def _quant_image_reasons(values: dict, machine: dict, pipeline: str, label: Callable[[str], str]) -> list[str]:
     images = machine["quant_images"].get(pipeline) or []
     if values.get("quant_image") and values["quant_image"] not in images:
-        return [f"{label('quant_image')}: for {pipeline}, {values['machine']} allows only {'; '.join(images) or 'no image'}"
-                + (f"; empty means {images[0]}" if images else "")]
+        return [Soft(f"{label('quant_image')}: for {pipeline}, {values['machine']} allows only {'; '.join(images) or 'no image'}"
+                     + (f"; empty means {images[0]}" if images else ""))]
+    if not values.get("quant_image") and not images:
+        return [f"{label('quant_image')}: {values['machine']} has no image for {pipeline} in {intake.LAUNCH_PATH}; name one, "
+                "or choose a pipeline that it has an image for"]
     return []
 
 
@@ -399,14 +413,14 @@ def scope(body: str, values: dict, settings: dict, schema: dict, issue: int | No
     machine = machine_settings(values, settings)
     if not model_allowed(values, wl, machine):
         listed = machine.get("models") if machine and machine.get("models") else wl["models"]
-        out.append(f"{label('model')}: not on the whitelist, which has only {_listed(listed, 'and')}")
+        out.append(Soft(f"{label('model')}: not on the whitelist, which has only {_listed(listed, 'and')}"))
     goal = ("objective", "objectives") if values.get("objective") else ("goal", "goals")
     for fid, key in (("device", "devices"), goal, ("action", "actions")):
         if values.get(fid) not in wl[key]:
             out.append(f"{label(fid)}: {'empty' if not values.get(fid) else 'not on the whitelist'}; choose {options(fid, wl[key])}")
     if values.get("pipeline") and values["pipeline"] not in wl["pipelines"]:
-        out.append(f"{label('pipeline')}: not on the whitelist; choose {options('pipeline', wl['pipelines'])}, "
-                   "or leave it empty for the plan's")
+        out.append(Soft(f"{label('pipeline')}: not on the whitelist; choose {options('pipeline', wl['pipelines'])}, "
+                        "or leave it empty for the plan's"))
     if machine is None:
         out.append(f"{label('machine')}: not on the whitelist, which has only {_listed(wl['machines'], 'and')}")
     else:
@@ -425,12 +439,13 @@ def scope(body: str, values: dict, settings: dict, schema: dict, issue: int | No
         shown = _shown(values, wl, issue)
         for fid, key, dirs in (("source_path", "source", "source_dirs"), ("output_path", "output", "output_dirs")):
             if values.get(fid) and not under(values[fid], machine[dirs]):
-                out.append(f"{label(fid)}: {name} allows only paths under {_listed(machine[dirs])}, of letters, digits, "
-                           f"'.', '_', '-' and '/'; empty means {machine[key].format(**shown)}")
+                text = (f"{label(fid)}: {name} allows only paths under {_listed(machine[dirs])}, of letters, digits, "
+                        f"'.', '_', '-' and '/'; empty means {machine[key].format(**shown)}")
+                out.append(Soft(text) if under(values[fid], list(SEEN_ROOTS)) else text)
         images = machine["eval_images"]
         if values.get("eval_image") and values["eval_image"] not in images:
-            out.append(f"{label('eval_image')}: {name} allows only {'; '.join(images)}; empty means {images[0]}")
-        if values.get("pipeline") in wl["pipelines"]:
+            out.append(Soft(f"{label('eval_image')}: {name} allows only {'; '.join(images)}; empty means {images[0]}"))
+        if values.get("pipeline"):
             out += _quant_image_reasons(values, machine, values["pipeline"], label)
     for fid, key in (("validation", "validation"), ("allowed_ops", "allowed_ops")):
         if not set(values.get(fid) or []) <= set(wl[key]):
@@ -446,7 +461,7 @@ def scope(body: str, values: dict, settings: dict, schema: dict, issue: int | No
                    f"{'; '.join(wl['upload_repos']) or 'no repository'}")
     for fid in FREE_TEXT:
         if values.get(fid):
-            out.append(f"{label(fid)}: must be empty")
+            out.append(Soft(f"{label(fid)}: must be empty") if fid == "notes" else f"{label(fid)}: must be empty")
     return out
 
 
@@ -470,13 +485,35 @@ def plan_scope(values: dict, settings: dict, schema: dict, pipeline: str | None,
             pass
         elif pipeline not in wl["pipelines"]:
             why = f"{plan} uses {pipeline}, which is not on the whitelist" if pipeline else "there is no plan to take it from"
-            out.append(f"{label('pipeline')}: empty, and {why}; choose {options('pipeline', wl['pipelines'])}")
+            text = f"{label('pipeline')}: empty, and {why}; choose {options('pipeline', wl['pipelines'])}"
+            # Only a pipeline of the Pipeline field has a job and images; the plan's "manual" has neither.
+            if pipeline in intake.option_values(next(f for f in intake.fields(schema) if f["id"] == "pipeline")):
+                out.append(Soft(text))
+                if machine:
+                    out += _quant_image_reasons(values, machine, pipeline, label)
+            else:
+                out.append(text)
         elif machine:
             out += _quant_image_reasons(values, machine, pipeline, label)
     if machine and tp and not values.get("tp") and not values.get("gpus") and tp > len(machine["gpus"]):
         out.append(f"{label('tp')}: empty, and the plan's TP {int(tp)} needs more GPUs than {values['machine']} lets a run use "
                    f"({_gpu_list(machine)}); give a smaller size, or edit the plan")
     return out
+
+
+def force_reasons(values: dict, schema: dict, pipeline: str | None, plan_id: str | None = None) -> list[str]:
+    """What a force start that skips whitelist items needs besides the items it does not skip: it runs only the operations
+    the request ticks, so a plan that downloads a published checkpoint (``existing``) needs Download ticked."""
+    label, options = _labels(schema)
+    if pipeline == "existing" and "download" not in (values.get("allowed_ops") or []):
+        return [f"{label('allowed_ops')}: {f'plan {plan_id}' if plan_id else 'the plan'} downloads a published checkpoint "
+                f"(existing) in its quantize step, and {options('allowed_ops', ['download'])} is not ticked; a force start "
+                "runs only the ticked operations"]
+    return []
+
+
+def _parent_exists(path: str) -> bool:
+    return Path(path).parent.is_dir()
 
 
 def run_request(req: dict, settings: dict, issue: int, start: dict, pipeline: str | None = None, tp: int | None = None) -> dict:
@@ -547,11 +584,11 @@ def edit_reasons(edits: list[dict], settings: dict) -> list[str]:
     out = []
     for e in edits:
         if e["layer"] not in (allowed.get("layers") or []):
-            out.append(f"Plan edit {e['layer']}={e['scheme']}: the layer is not on the whitelist "
-                       f"({', '.join(allowed.get('layers') or []) or 'none'})")
+            out.append(Soft(f"Plan edit {e['layer']}={e['scheme']}: the layer is not on the whitelist "
+                            f"({', '.join(allowed.get('layers') or []) or 'none'})"))
         elif e["scheme"] not in (allowed.get("schemes") or []):
-            out.append(f"Plan edit {e['layer']}={e['scheme']}: the scheme is not on the whitelist "
-                       f"({', '.join(allowed.get('schemes') or []) or 'none'})")
+            out.append(Soft(f"Plan edit {e['layer']}={e['scheme']}: the scheme is not on the whitelist "
+                            f"({', '.join(allowed.get('schemes') or []) or 'none'})"))
     return out
 
 
@@ -723,9 +760,23 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
     ``here`` is where this run is: what ``locate`` returns, which finds the machine from the host name; an SSH alias
     the caller found itself; or None when the caller does not check it. A request that fits starts only when that
     machine is its Target machine; anywhere else, or when ``locate`` found no machine, nothing starts, and a request that
-    waits gets one more reason, since an approval there cannot run it."""
-    def result(outcome: str, reasons: list[str], start: dict | None = None, req: dict | None = None, plan: dict | None = None) -> dict:
-        return {"outcome": outcome, "reasons": reasons, "comment": start, "request": req, "plan": plan}
+    waits gets one more reason, since an approval there cannot run it.
+
+    A force start comment (``/run-quant-force plan 7-2``) counts under the same rules and starts the plan it names the same
+    way, except that the reasons of the whitelist's soft items (``Soft``) do not hold it: they are the decision's
+    ``skipped``. A force start that skips one also needs ``force_reasons`` to be empty, and when the check runs on the
+    machine, a Model output path outside the machine's output_dirs must be in a directory that exists."""
+    def result(outcome: str, reasons: list[str], start: dict | None = None, req: dict | None = None, plan: dict | None = None,
+               skipped: list[str] | None = None) -> dict:
+        return {"outcome": outcome, "reasons": reasons, "comment": start, "request": req, "plan": plan,
+                "force": bool(start) and planrecord.forced(start["body"]), "skipped": skipped or []}
+
+    def soft(found: list[str]) -> list[str]:
+        """The reasons that hold this start: all of them, or for a force start those of no soft item."""
+        if not force:
+            return found
+        skipped.extend(r for r in found if isinstance(r, Soft))
+        return [r for r in found if not isinstance(r, Soft)]
 
     if facts["state"] != "open":
         return result("none", ["the issue is closed"])
@@ -751,8 +802,9 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
     req = intake.request(values, database)
     req["issue"] = facts["number"]
     record, why = plan_reason(start, facts)
+    force, skipped = planrecord.forced(start["body"]), []
     req["plan_edits"], _ = plan_edits(facts, owners, database, until=made_at(record) if record else start)
-    reasons = scope(facts["body"], values, settings, schema, facts["number"]) + edit_reasons(req["plan_edits"], settings)
+    reasons = soft(scope(facts["body"], values, settings, schema, facts["number"]) + edit_reasons(req["plan_edits"], settings))
     if why:
         reasons.append(why)
     if reasons:
@@ -783,28 +835,40 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
     if req.get("pipeline") and pipeline != req["pipeline"]:
         return result("none", [f"plan {record['id']} cannot use the pipeline the request names ({req['pipeline']}); change a "
                                "layer type or the Pipeline field, then start the new plan"], start, req)
-    late = plan_scope(values, settings, schema, pipeline, rebuilt.get("tp"), record["id"])
+    late = soft(plan_scope(values, settings, schema, pipeline, rebuilt.get("tp"), record["id"]))
+    if skipped:
+        late += force_reasons(values, schema, pipeline, record["id"])
     if late:
         return result("wait", late + _elsewhere_reason(values, here, settings, schema), start, req)
     if here is not None and _here(here, settings)[0] != req.get("machine"):
         return result("none", [elsewhere(req.get("machine"), here, settings)], start, req)
     out = run_request(req, settings, facts["number"], start, pipeline, rebuilt.get("tp"))
+    machine = settings["machines"][req["machine"]]
+    if skipped and here is not None and values.get("output_path") and not under(values["output_path"], machine["output_dirs"]) \
+            and not _parent_exists(out["output_path"]):
+        return result("none", [f"{_labels(schema)[0]('output_path')}: the directory it would be made in does not exist on "
+                               f"{req['machine']}; outside the machine's output_dirs a force start writes only into a "
+                               "directory that exists"], start, req)
     out.update(action="quantize", revision=record["revision"], plan_id=record["id"], plan_hash=record["hash"])
-    return result("start", [], start, out, rebuilt["plan"])
+    return result("start", [], start, out, rebuilt["plan"], skipped)
 
 
-def _checked_start(start: str) -> str:
-    if start and not COPY_START_RE.fullmatch(start):
+def _checked_start(start: str | tuple[str, ...]) -> tuple[str, ...]:
+    """The start comments to copy in ``start`` (one, or a tuple), each checked against COPY_START_RE."""
+    starts = tuple(s for s in ((start,) if isinstance(start, str) else start) if s)
+    if not all(COPY_START_RE.fullmatch(s) for s in starts):
         raise QuantError("only a start comment in backticks, such as `/run-quant plan 7-1`, may be written for an owner to copy")
-    return start
+    return starts
 
 
-def guard(text: str, answer: bool = False, start: str = "") -> str:
+def guard(text: str, answer: bool = False, start: str | tuple[str, ...] = "") -> str:
     """The text, if a run may post it: never a word that starts an agent, and the answer marker only from
-    ``launch check`` (``answer``). ``start`` lets a plan comment of github-actions[bot] write that one start comment
+    ``launch check`` (``answer``). ``start`` lets a comment of github-actions[bot] write those start comments
     (COPY_START_RE); a run never passes it."""
-    start = _checked_start(start)
-    folded = (text.replace(start, "") if start else text).casefold()
+    folded = text
+    for line in _checked_start(start):
+        folded = folded.replace(line, "")
+    folded = folded.casefold()
     found = [w for w in TRIGGER_WORDS if w in folded] + ([] if answer or ANSWER_TAG not in folded else [ANSWER_TAG])
     if found:
         raise QuantError(f"refusing to post a comment that contains {', '.join(found)}: a comment from a run must "
@@ -816,12 +880,15 @@ def guard(text: str, answer: bool = False, start: str = "") -> str:
     return text
 
 
-def neutralize(text: str, keep: str = "") -> str:
-    """Text that quotes the issue, with the start keyword and the mentions in TRIGGER_WORDS made inert, except ``keep``:
-    the one start comment an intake-check comment writes for an owner to copy (COPY_START_RE)."""
-    keep = _checked_start(keep)
-    parts = text.split(keep) if keep else [text]
-    text = keep.join(re.sub(re.escape(START_KEYWORD), "[start keyword]", part, flags=re.I) for part in parts)
+def neutralize(text: str, keep: str | tuple[str, ...] = "") -> str:
+    """Text that quotes the issue, with the start keyword (also inside FORCE_KEYWORD) and the mentions in TRIGGER_WORDS
+    made inert, except ``keep``: the start comments an intake-check comment writes for an owner to copy (COPY_START_RE),
+    one or a tuple of them."""
+    keeps = _checked_start(keep)
+    parts = re.split("(" + "|".join(re.escape(k) for k in keeps) + ")", text) if keeps else [text]
+    # re.split with one group puts the kept lines at the odd indices.
+    text = "".join(part if i % 2 else re.sub(re.escape(START_KEYWORD), "[start keyword]", part, flags=re.I)
+                   for i, part in enumerate(parts))
     return re.sub(r"@(?=cursor|codex|claude)", "", text, flags=re.I)
 
 
@@ -848,19 +915,30 @@ def render(decision: dict, settings: dict, run_url: str = "") -> str:
     start = decision["comment"]
     lines = [f"<!-- {ANSWER_TAG} answered={int(start['id'])} -->"]
     if decision["outcome"] == "wait":
-        lines += [f"## Waiting for {approver}", "",
-                  f"Nothing was run. This request, or its start comment, is outside the launch whitelist in "
-                  f"{intake.LAUNCH_PATH} or names no plan that can start, so it waits for {approver}:", ""]
+        lines += [f"## Waiting for {approver}", ""]
+        if decision.get("force"):
+            lines += [f"Nothing was run. The start comment is a force start, which skips only {SOFT_ITEMS} of the launch "
+                      f"whitelist in {intake.LAUNCH_PATH}, and these hold it, so it waits for {approver}:", ""]
+        else:
+            lines += [f"Nothing was run. This request, or its start comment, is outside the launch whitelist in "
+                      f"{intake.LAUNCH_PATH} or names no plan that can start, so it waits for {approver}:", ""]
         lines += [f"- {r}" for r in decision["reasons"]]
         lines += ["", f"To go ahead, {approver} approves it in the conversation of this run{where}, or edits the request "
                       "to fit the whitelist and posts a new start comment. A comment on this issue approves nothing. "
                       f"See {intake.LAUNCH_DOC}."]
     else:
         req = decision["request"]
-        lines += ["## Run started", "",
-                  f"The request fits the launch whitelist in {intake.LAUNCH_PATH}, so this run started on the start "
-                  f"comment by {start['author']} without further approval.", "",
-                  "| | |", "|---|---|", f"| Plan | {req['plan_id']} (hash {req['plan_hash']}) |", f"| Model | {req['model']} |",
+        if decision.get("skipped"):
+            lines += ["## Run started with force", "", "Started with force: whitelist skipped for:", ""]
+            lines += [f"- {r}" for r in decision["skipped"]]
+            lines += ["", f"The start comment by {start['author']} is a force start, so this run started without further "
+                          f"approval; every other item of the launch whitelist in {intake.LAUNCH_PATH} fits.", ""]
+        else:
+            lines += ["## Run started", "",
+                      f"The request fits the launch whitelist in {intake.LAUNCH_PATH}, so this run started on the start "
+                      f"comment by {start['author']} without further approval.", ""]
+        # Off the model list, the model is the request's own text, which may hold the start keyword.
+        lines += ["| | |", "|---|---|", f"| Plan | {req['plan_id']} (hash {req['plan_hash']}) |", f"| Model | {neutralize(req['model'])} |",
                   f"| Machine | {req['machine']}, {_gpus(req)}{_tp(req)} |",
                   f"| Pipeline | {req['pipeline']} |", f"| GSM8K | {'yes' if 'gsm8k' in req['validation'] else 'no'} |",
                   *([f"| Plan edits | {_edits(req)} |"] if req.get("plan_edits") else []), "",
@@ -875,31 +953,45 @@ def summary(decision: dict, settings: dict) -> list[str]:
         return [f"Not started: {'; '.join(decision['reasons'])}.", "Run nothing for this request."]
     start = decision["comment"]
     if decision["outcome"] == "wait":
-        return ([f"Waiting for {settings['approver']}: the request or its start comment {start['id']} is outside the "
-                 "launch whitelist:"] + [f"  - {r}" for r in decision["reasons"]]
+        what = (f"the force start comment {start['id']} skips only the soft whitelist items, and these hold it"
+                if decision.get("force") else f"the request or its start comment {start['id']} is outside the launch whitelist")
+        return ([f"Waiting for {settings['approver']}: {what}:"] + [f"  - {r}" for r in decision["reasons"]]
                 + ["Run nothing for this request: no download, no job, no GPU, no other machine."])
     req = decision["request"]
     plan_note = f", plan edits {_edits(req)}" if req.get("plan_edits") else ""
-    return [f"Start: plan {req['plan_id']} (hash {req['plan_hash']}), {req['model']} on {req['machine']} {_gpus(req)}{_tp(req)}, "
+    line = (f"Start: plan {req['plan_id']} (hash {req['plan_hash']}), {req['model']} on {req['machine']} {_gpus(req)}{_tp(req)}, "
             f"pipeline {req['pipeline']}, GSM8K {'yes' if 'gsm8k' in req['validation'] else 'no'}{plan_note}; "
-            f"start comment {start['id']} by {start['author']}."]
+            f"start comment {start['id']} by {start['author']}")
+    if decision.get("skipped"):
+        return [f"{line}, a force start; whitelist skipped for:"] + [f"  - {r}" for r in decision["skipped"]]
+    return [f"{line}."]
 
 
 PREVIEW_TEXT = {
     "en": ("Launch whitelist: this request fits {path}, so an owner's start comment would run it without further approval.",
-           "Launch whitelist: this request does not fit {path}, so an owner's start comment would make it wait for {approver}:"),
+           "Launch whitelist: this request does not fit {path}, so an owner's start comment would make it wait for {approver}:",
+           "To start it anyway, skipping these whitelist items: {start}",
+           f"A force start would wait for {{approver}} too: it skips only {SOFT_ITEMS}, and needs every other item to fit."),
 }
 
 
 PREVIEW_TEXT.update({lang: tuple(lines) for lang, lines in l10n.extra("preview").items()})
 
 
-def preview(reasons: list[str], settings: dict, lang: str = "en") -> list[str]:
-    """The intake-check comment's lines on whether a start comment would run the request as it stands."""
-    fits, waits = PREVIEW_TEXT[lang]
+def preview(reasons: list[str], settings: dict, lang: str = "en", plan_id: str | None = None,
+            held: list[str] | None = None) -> list[str]:
+    """The intake-check comment's lines on whether a start comment would run the request as it stands. With the id of the
+    plan the comment reports, a request held only by soft items gets the force start comment to copy, and any other
+    request that does not fit a line saying that a force start would wait too, with ``held`` (``force_reasons``)."""
+    fits, waits, force, no_force = PREVIEW_TEXT[lang]
     if not reasons:
         return [fits.format(path=intake.LAUNCH_PATH)]
-    return [waits.format(path=intake.LAUNCH_PATH, approver=settings["approver"]), ""] + [f"- {r}" for r in reasons]
+    lines = [waits.format(path=intake.LAUNCH_PATH, approver=settings["approver"]), ""] + [f"- {r}" for r in reasons]
+    if not plan_id:
+        return lines
+    if held or not all(isinstance(r, Soft) for r in reasons):
+        return lines + ["", no_force.format(approver=settings["approver"])] + ([""] + [f"- {r}" for r in held] if held else [])
+    return lines + ["", force.format(start=f"`{planrecord.force_comment(plan_id)}`")]
 
 
 def post_comment(repo: str, number: int, text: str, run: Runner = subprocess.run) -> str:

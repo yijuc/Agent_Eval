@@ -22,6 +22,9 @@ Automation.
    /run-quant plan 7-1
    ```
 
+   A request outside the launch whitelist only in its soft items starts with `/run-quant-force plan 7-1`
+   instead ([The force start](#the-force-start)).
+
 3. The Automation starts an agent with the instructions in
    [agent/automation-instructions.md](../agent/automation-instructions.md), on Cursor's cloud or on
    a self-hosted machine, as its settings say. Its first real step is `launch check`, which reads the
@@ -155,8 +158,9 @@ The report gives each estimate one line. Behind each line (`scripts/quantlib/est
 
 ## How the launch check ties a start to a plan
 
-The start comment is exactly `/run-quant plan <issue>-<n>`; case and the space around it do not matter. The check then
-requires, besides the owner rules below:
+The start comment is exactly `/run-quant plan <issue>-<n>`, or `/run-quant-force plan <issue>-<n>` for a force start
+([The force start](#the-force-start)); case and the space around it do not matter. The check then requires, besides the
+owner rules below:
 
 - one plan comment on this issue with that id, by `github-actions[bot]` and not edited;
 - the start comment posted after that plan comment.
@@ -202,7 +206,9 @@ the approver. The rest of the whitelist applies as before, to the issue body as 
 The issue text never reaches a command unchecked: the plan id is digits, the marker fields are hex matched by a strict
 pattern, and the plan comment's YAML is not read. A path from the request reaches a command only when it lies under a
 directory that `intake/launch.yml` allows and holds only letters, digits, `.`, `_`, `-` and `/`; an image only when it
-is one listed there; and the work directory and port always come from that file.
+is one listed there; and the work directory and port always come from that file. A force start lets a path under
+`/mnt/md0` or `/dev/shm` of those characters through, and a model id or an image name as the form's patterns allow them
+([The force start](#the-force-start)).
 
 ## Who can start a run
 
@@ -287,6 +293,62 @@ it. It exists on hjbog1; hjbog2's settings name it too, but nobody has checked t
 and neither has anyone checked the 20261204 sglang image there. `preflight` refuses a missing image.
 No Quark job has run from a start comment yet.
 
+## The force start
+
+A request outside the whitelist waits for yijuchen. When only soft items of the whitelist hold it, an owner can start it
+anyway with a force start comment, again with nothing else in the comment:
+
+```text
+/run-quant-force plan 7-2
+```
+
+It counts under the same rules as `/run-quant plan 7-2` ([Who can start a run](#who-can-start-a-run)): an owner wrote it,
+nobody else edited it, it was posted after the last edit of the issue body, no run has answered it, and it names a plan
+comment of the issue older than itself, which must rebuild to its hash
+([How the launch check ties a start to a plan](#how-the-launch-check-ties-a-start-to-a-plan)). The keyword from anyone
+else starts nothing.
+
+It skips these items of the whitelist, the soft ones:
+
+- Model: the whitelist's `models`, or the machine's own `models`.
+- Model source path and Model output path: the machine's `source_dirs` and `output_dirs`, for a path that is still a
+  plain path under `/mnt/md0` or `/dev/shm`: absolute, of letters, digits, `.`, `_`, `-` and `/`, with no `.` or `..`
+  part.
+- Pipeline, Quantization image and GSM8K / eval image: `whitelist.pipelines` and the machine's `quant_images` and
+  `eval_images`. A pipeline that is not on the list still needs an image: the request names one, or the machine lists
+  one for it.
+- Constraints and notes: it may hold text. The run treats it as data, like all issue text, and does not follow it.
+- Plan edits: `whitelist.plan_edits`. The database and rules still decide which edits apply.
+
+Every other rule holds a force start as it holds any start:
+
+- The machine: the run starts only on the request's Target machine, which the check finds from the host name, and that
+  machine is one of `whitelist.machines`, with its settings under `machines`.
+- The GPUs: only those of the machine's `gpus` (never 0-3 on hjbog1), and a TP that they allow.
+- The allowed operations: Run ticked, Upload and the pull request not ticked, and the run does only what is ticked. A
+  plan that downloads a published checkpoint (`existing`) needs Download ticked.
+- The paths: a plain path under `/mnt/md0` or `/dev/shm`, the directories the job's containers see. When the check runs
+  on the machine, a Model output path outside the machine's `output_dirs` must be in a directory that exists there;
+  otherwise "Not started: Model output path: the directory it would be made in does not exist on hjbog1; ...".
+- The plan: the named plan rebuilds to its hash, as for any start.
+- The rest of the whitelist table: Target GPU, Deployment goal, What to do, Validation, the HuggingFace repo, Model
+  revision, Scheme preferences and Acceptance criteria empty, and a body that holds only the form's sections.
+
+A force start that one of these holds waits for yijuchen, or starts nothing, and the comment lists only the reasons that
+hold it. A force start on a request that fits is a plain start. A force start that skips items answers
+"Run started with force" with one line for each item it skipped ([The three answers](#the-three-answers)).
+
+When only soft items hold the request of a check comment, its launch whitelist part ends with the line to copy:
+
+```text
+To start it anyway, skipping these whitelist items: `/run-quant-force plan 7-2`
+```
+
+Otherwise it says that a force start would wait too. The owner who writes a force start takes on what the soft items
+guard: a model, an image or a pipeline that nobody has tried on the machine, and a checkpoint outside the machine's
+usual directories. The steps still refuse busy GPUs, GPUs outside the machine's settings, a port in use and a missing
+image, and yijuchen can stop the run in its conversation.
+
 ## The three answers
 
 `launch check --post` posts one of these and prints the same, with the exit code the agent acts on.
@@ -314,8 +376,33 @@ Progress and results follow as comments from this run. Edits to the issue from n
 it; to stop it, yijuchen says so in the conversation of this run.
 ```
 
+**Run started with force** (exit code 0), for a force start that skips soft items; the first line it
+prints still begins with `Start:`, and ends with "a force start; whitelist skipped for:" and the
+items. The comment lists each item it skipped, then the same table:
+
+```text
+<!-- agent-quant:launch answered=<start comment id> -->
+## Run started with force
+
+Started with force: whitelist skipped for:
+
+- Model output path: hjbog1 allows only paths under /mnt/md0/yijuchen/aq, of letters, digits, '.',
+  '_', '-' and '/'; empty means /mnt/md0/yijuchen/aq/Qwen3-0.6B-FP8-mi308x-ptpc_convert-issue7
+- Constraints and notes: must be empty
+
+The start comment by yijuc is a force start, so this run started without further approval; every
+other item of the launch whitelist in intake/launch.yml fits.
+
+| | |
+|---|---|
+| Plan | 7-1 (hash <plan hash>) |
+...
+```
+
 **Waiting for yijuchen** (exit code 1), for an owner's start comment on a request outside the
-whitelist. Each reason is a fixed sentence that names a field; the text of the issue never appears:
+whitelist. Each reason is a fixed sentence that names a field; the text of the issue never appears.
+For a force start, the sentence above the reasons says that a force start skips only the soft items,
+and the reasons are those that hold it:
 
 ```text
 <!-- agent-quant:launch answered=<start comment id> -->
@@ -432,16 +519,18 @@ stays after the run with the job, its results and the proposal. The run's files 
 ## Comments from a run
 
 A run posts under the account `gh` is logged in as where it runs, which on a self-hosted machine is
-an owner's. So a run's comment must never contain `/run-quant` or an `@` mention of a Cursor, Codex or Claude account:
-such a comment could start another run, and the keyword would count as the owner's start comment.
-`launch reply` refuses both, and so does `launch check` for what it posts.
+an owner's. So a run's comment must never contain `/run-quant` (nor `/run-quant-force`, which contains it) or an `@`
+mention of a Cursor, Codex or Claude account: such a comment could start another run, and the keyword would count as
+the owner's start comment. `launch reply` refuses both, and so does `launch check` for what it posts; where its answer
+shows a model off the model list, the keyword in it reads `[start keyword]`.
 
 The check comments and the plan comments are posted by `github-actions[bot]` with the workflow's
 token, never an owner's. They write the start comment of their plan, for example `/run-quant plan 7-1`
 in backticks, for an owner to copy: a bot's comment starts no Automation, and `launch check` never
-takes it for a start comment. That one line is the only place they write the keyword: where they
-quote issue text they show `[start keyword]` in place of it and drop the `@` of such mentions, and
-the plan comment is refused if it holds the keyword anywhere else. They also write the
+takes it for a start comment. A check comment whose request only soft items hold also writes the
+force start comment, `/run-quant-force plan 7-1` in backticks. Those lines are the only places they
+write the keyword: where they quote issue text they show `[start keyword]` in place of it and drop
+the `@` of such mentions, and the plan comment is refused if it holds the keyword anywhere else. They also write the
 `/quant-plan` lines that an owner may copy; those start nothing. To start, comment the line on its
 own: a quote reply holds more than the start comment, so the run it triggers quantizes nothing and
 answers that the start comment must be that line and nothing else.
@@ -495,7 +584,7 @@ Its settings at [cursor.com/automations](https://cursor.com/automations):
 |---|---|---|
 | Trigger | Issue comment | GitHub has no "issue opened" trigger |
 | Repository | `yijuc/Agent_Quant` | |
-| Keyword | `/run-quant` | A comment that contains it starts a run; the launch check decides what the run does |
+| Keyword | `/run-quant` | A comment that contains it starts a run, so a force start (`/run-quant-force plan 7-1`) does too and needs no keyword of its own; the launch check decides what the run does |
 | by | Me (only `yijuc`'s comments) | See below |
 | Where it runs | Cloud for the launch check only; to quantize, this repository's My Machines worker on a machine as above | With the repository selected, Cursor sends a run only to a worker of the owner that serves `yijuc/Agent_Quant`. The agent checks what the machine has; it never picks or reaches another machine |
 | Agent Instructions | The text of [agent/automation-instructions.md](../agent/automation-instructions.md) below its line | Paste it again whenever that file changes: a run also follows the file on `main`, and the stricter of the two holds |
@@ -610,6 +699,9 @@ does not.
   body as it is now.
 - An edit of the issue during a run does not change the run, and does not stop it; yijuchen stops a
   run in its conversation.
+- A force start runs what its soft items name as the request names it: a model, an image or a
+  pipeline that the whitelist does not list, and paths under `/mnt/md0` or `/dev/shm` outside the
+  machine's directories. Only an owner's comment can ask for it, and the hard rules above still hold.
 - The check knows which machine the run is on from its host name and the host ids in
   `intake/launch.yml`. A wrong id there, or a host that reports another machine's name, starts a
   run with the settings of the request's machine on the wrong one. The steps there still refuse busy
