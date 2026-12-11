@@ -101,10 +101,11 @@ database proposal adds its kernel record, with its source
 load mixed fp8 block and per-channel" would leave block-scaled FP8 layers next to per-channel FP8 ones, which sglang
 cannot load ([design.md](design.md#how-a-plan-is-made)): for Qwen3-0.6B-FP8 on gfx942, `attention=keep` alone keeps
 attention in `fp8_block128` while the dense MLP becomes `fp8_ptpc`. The row under it names both layer types and changes
-them together, in one comment that `/quant-plan` accepts. A row that says "not accepted: needs calibration" names a
-scheme whose static scales need calibration data, which only Quark's in-memory PTQ collects, for a plan that flow cannot
-take; the note under the table says why, for example an already-quantized source such as Qwen3-0.6B-FP8
-([design.md](design.md#how-a-plan-is-made)). `keep` shows the kernel of the source format;
+them together, in one comment that `/quant-plan` accepts. A row that says "not accepted: no pipeline can make it" has a
+kernel, but no pipeline can make the plan it gives, and the list under the table says why: no Quark scheme writes
+`fp8_block128`, or a scheme that needs calibration data meets a plan Quark's in-memory PTQ cannot take, such as an
+already-quantized source like Qwen3-0.6B-FP8 ([design.md](design.md#how-a-plan-is-made)). `keep` shows the kernel of the
+source format;
 `unknown` there means no record of that format, as for a BF16 layer, which runs on the default GEMM. An owner picks a row
 by commenting on the issue with nothing but one line:
 
