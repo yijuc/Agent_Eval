@@ -429,7 +429,7 @@ def blocked(req: dict[str, Any], steps: list[dict[str, Any]]) -> list[str]:
 COMMENT_MARKER = "<!-- agent-quant:intake-check -->"
 _COMMENT_TEXT: dict[str, dict] = {
     "en": {
-        "problems": "Request check: {n} problem(s)", "passes": "Request check: passes",
+        "problems": "Request check: {n} problem(s)", "passes": "Request check: passed",
         "fix": "Edit the issue body to fix them, keeping the `###` headings. The check runs again after each edit.",
         "flagged": "Ticked operations that affect other people. The repository owner confirms them before the agent does them:",
         "no_report": "No plan report this time: {why}.",
