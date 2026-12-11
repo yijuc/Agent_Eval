@@ -2,10 +2,11 @@
 # such a run is set up. `launch check` reads this file; see docs/launching-agent.md.
 #
 # A request fits the whitelist when every field below has one of the listed values and every other
-# field of the form is empty: Model revision, Scheme preferences, Acceptance criteria, Reference
-# checkpoint, Paths on the target machine, Container images, and Constraints and notes. The body
-# may hold nothing but the form's sections, and the start comment nothing but the start keyword and
-# the plan it names.
+# field of the form is empty: Model revision, Scheme preferences, Acceptance criteria, Model source
+# path, Model output path, Quantization image, GSM8K / eval image, and Constraints and notes (and
+# Paths on the target machine and Container images in a request filed before those fields). The
+# body may hold nothing but the form's sections, and the start comment nothing but the start keyword
+# and the plan it names.
 # A request that does not fit waits for the approver: the agent says so on the issue and runs
 # nothing.
 #
@@ -23,8 +24,8 @@ whitelist:
   devices: [mi308x]
   # Target machine: SSH aliases; each needs an entry under machines below.
   machines: [hjbog1]
-  # GPUs to use: the request lists one or more of these. GPUs 0-3 of hjbog1 belong to another
-  # project. Every step that uses a GPU also refuses one that is not idle when it starts.
+  # Assign GPU indices to use: the request lists one or more of these. GPUs 0-3 of hjbog1 belong
+  # to another project. Every step that uses a GPU also refuses one that is not idle when it starts.
   gpus: [4, 5, 6, 7]
   # Pipeline: the request names one of these.
   pipelines: [ptpc_convert, quark_file2file, quark_ptq]
@@ -42,6 +43,10 @@ whitelist:
   validation: [gsm8k]
   # Allowed operations: these may be ticked or not; uploading and pull requests may not be ticked.
   allowed_ops: [download, run]
+  # HuggingFace repo (only if Upload is checked): empty unless Upload is ticked, and then exactly one
+  # of these. Upload is never on allowed_ops, so a request that ticks it still waits for the
+  # approver, who confirms the upload in the conversation of the run.
+  upload_repos: [ginsongsong/DeepSeek-V4.1-Flash-FP4PTPC]
   # Plan edits: an owner's `/quant-plan <layer>=<scheme>` comment (see docs/launching-agent.md) may change
   # these layer types to these schemes without approval, when the database and rules also allow
   # the scheme for that layer on the target architecture. Any other edit makes the request wait.

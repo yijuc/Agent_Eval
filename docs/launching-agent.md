@@ -159,20 +159,24 @@ approval. A request fits it when every field has a value from this table:
 | Model | `Qwen/Qwen3-0.6B-FP8`, matched exactly |
 | Target GPU | MI308X (gfx942) |
 | Target machine | `hjbog1` |
-| GPUs to use | One or more of 4, 5, 6 and 7. GPUs 0-3 of hjbog1 belong to another project |
+| Assign GPU indices to use | One or more of 4, 5, 6 and 7. GPUs 0-3 of hjbog1 belong to another project. A request filed before the field was renamed has GPUs to use instead |
 | Pipeline | `ptpc_convert`, `quark_file2file` or `quark_ptq`, chosen in the form |
 | Validation | GSM8K ticked or not; nothing else ticked |
 | What to do | Recommend a plan and wait for review, the only choice of the form (or "... wait for my review", its wording before); the start comment runs the plan it names |
 | Deployment goal | Any of the four. A request filed before the field has an Objective instead, which may be any of the three |
 | Allowed operations | Download and Run, ticked or not; Upload and the pull request not ticked |
+| HuggingFace repo (only if Upload is checked) | Empty. Filled while Upload is not ticked, it is a reason to wait. With Upload ticked, which waits anyway, anything but `ginsongsong/DeepSeek-V4.1-Flash-FP4PTPC` (`whitelist.upload_repos`, matched exactly) is another reason. An upload still needs yijuchen's confirmation in the conversation of the run |
 | Tensor parallel size | Empty, or the number of GPUs listed |
 | Plan edits | None, or `/quant-plan` comments of an owner for the layers and schemes under `whitelist.plan_edits` (`moe`, `shared_expert`, `attention`, `dense_mlp`; `keep` and `fp8_ptpc`) |
-| Model revision, Scheme preferences, Acceptance criteria, Reference checkpoint, Paths on the target machine, Container images, Constraints and notes | Empty |
+| Model revision, Scheme preferences, Acceptance criteria, Model source path, Model output path, Quantization image, GSM8K / eval image, Constraints and notes | Empty. A request filed before the path and image fields has Paths on the target machine and Container images instead, which must be empty too |
 
 Besides that, the body holds nothing but the form's sections: no text above the first `###`
 heading, no `###` section the form does not have, no line in a checkbox section that is not one of
 its checkboxes, and no HTML comment, which GitHub does not show. The start comment holds nothing but
-the keyword and the plan id.
+the keyword and the plan id. A section the form had before under another label counts as the
+form's; one the form dropped, such as Reference checkpoint, or a checkbox it dropped, such as
+"Compare tensors with a reference checkpoint", does not, so a request filed with them waits until
+its body is edited.
 
 There is no free-text field in a request that fits. The run takes the values the request may not
 set from `intake/launch.yml`:
@@ -231,7 +235,7 @@ whitelist. Each reason is a fixed sentence that names a field; the text of the i
 Nothing was run. This request, or its start comment, is outside the launch whitelist in
 intake/launch.yml or names no plan that can start, so it waits for yijuchen:
 
-- GPUs to use: only GPUs 4, 5, 6, 7 run without approval
+- Assign GPU indices to use: only GPUs 4, 5, 6, 7 run without approval
 - Constraints and notes: must be empty
 - The start comment must be the start keyword, then plan and a plan id from the intake-check comment
   (for example plan 7-1), and nothing else

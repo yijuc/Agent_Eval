@@ -39,6 +39,27 @@ def form_fields(schema: dict) -> list[dict]:
     return [f for f in fields(schema) if not f.get("legacy_of")]
 
 
+def _replaces(spec: dict) -> list:
+    """The ids of the fields that replaced a field the form no longer shows."""
+    newer = spec.get("legacy_of") or []
+    return list(newer) if isinstance(newer, list) else [newer]
+
+
+def _labels(spec: dict) -> list:
+    """Every heading the field may have in a body: its label, then the headings it had before."""
+    return [spec.get("label"), *(spec.get("legacy_labels") or [])]
+
+
+def headings(schema: dict) -> dict[str, dict]:
+    """``{heading: field}`` for every heading a body may hold, the earlier ones included."""
+    return {heading: spec for spec in fields(schema) for heading in _labels(spec)}
+
+
+def _heading(spec: dict, found: dict[str, str]) -> str | None:
+    """The heading a body uses for the field: its label, or else one it had before."""
+    return next((h for h in _labels(spec) if h in found), None)
+
+
 def option_values(spec: dict) -> list[str]:
     """The values of the options the form offers."""
     return list(spec.get("values") or spec.get("options") or [])
@@ -60,6 +81,7 @@ def schema_problems(schema: dict) -> list[str]:
     by_id = {f.get("id"): f for f in flat}
     ids: set = set()
     labels: set = set()
+    replaced: set = set()
     for spec in flat:
         where = f"field {spec.get('id')}"
         for key in ("id", "label", "type", "description"):
@@ -67,10 +89,15 @@ def schema_problems(schema: dict) -> list[str]:
                 problems.append(f"{where}: {key} is missing")
         if spec.get("id") in ids:
             problems.append(f"{where}: duplicate id")
-        if spec.get("label") in labels:
-            problems.append(f"{where}: duplicate label {spec.get('label')!r}")
+        before = spec.get("legacy_labels")
+        if before is not None and (not isinstance(before, list) or not before or not all(isinstance(h, str) and h for h in before)):
+            problems.append(f"{where}: legacy_labels must list the headings the field had before")
+        else:
+            for heading in _labels(spec):
+                if heading in labels:
+                    problems.append(f"{where}: duplicate label {heading!r}")
+                labels.add(heading)
         ids.add(spec.get("id"))
-        labels.add(spec.get("label"))
         if spec.get("type") not in TYPES:
             problems.append(f"{where}: type must be one of {', '.join(TYPES)}")
         options = spec.get("options")
@@ -95,10 +122,16 @@ def schema_problems(schema: dict) -> list[str]:
         elif "legacy_values" in spec:
             problems.append(f"{where}: legacy_values needs legacy_options")
         if "legacy_of" in spec:
-            newer = by_id.get(spec["legacy_of"])
-            if not newer or newer is spec or newer.get("legacy_of"):
-                problems.append(f"{where}: legacy_of names {spec['legacy_of']}, which is not a field of the form")
-            elif spec.get("required") or spec.get("required_when"):
+            if not _replaces(spec):
+                problems.append(f"{where}: legacy_of must name the field or fields that replaced it")
+            for newer_id in _replaces(spec):
+                newer = by_id.get(newer_id) if isinstance(newer_id, str) else None
+                if not newer or newer is spec or newer.get("legacy_of"):
+                    problems.append(f"{where}: legacy_of names {newer_id}, which is not a field of the form")
+                elif newer_id in replaced:
+                    problems.append(f"{where}: legacy_of names {newer_id}, which another field names already")
+                replaced.add(newer_id)
+            if spec.get("required") or spec.get("required_when"):
                 problems.append(f"{where}: a field the form no longer shows cannot be required")
         if spec.get("pattern"):
             try:
@@ -206,7 +239,8 @@ def render_template(schema: dict) -> str:
         elif spec["type"] == "dropdown":
             lines.append(_comment(f"{requirement} {spec['description']} Enter one of: {'; '.join(spec['options'])}"))
         else:
-            lines.append(_comment(f"{requirement} {spec.get('expect') or spec['description']}"))
+            placeholder = f"\n{spec['placeholder']}" if spec.get("placeholder") else ""
+            lines.append(_comment(f"{requirement} {spec.get('expect') or spec['description']}{placeholder}"))
     return "\n".join(lines) + "\n"
 
 
@@ -252,25 +286,27 @@ def check(body: str, schema: dict) -> tuple[dict[str, Any], list[str]]:
     found, repeated = sections(body)
     flat = fields(schema)
     by_id = {f["id"]: f for f in flat}
-    older = {f["legacy_of"]: f for f in flat if f.get("legacy_of")}
+    older = {newer: f for f in flat for newer in _replaces(f)}
     values: dict[str, Any] = {}
     problems = [f"### {label} appears more than once; keep one" for label in repeated]
     for spec in flat:
         label, expect = spec["label"], spec.get("expect") or spec["description"]
         empty: Any = [] if spec["type"] == "checkboxes" else None
         required = bool(spec.get("required"))
-        newer = by_id.get(spec.get("legacy_of"))
+        heading = _heading(spec, found)
+        newer = [by_id[i] for i in _replaces(spec)]
         if newer:
-            # A request filed before the newer field meets the newer field's requirement with this section.
-            required = bool(newer.get("required")) and newer["label"] not in found and label in found
-        elif spec["id"] in older and older[spec["id"]]["label"] in found:
+            # A request filed before the newer fields meets their requirement with this section.
+            required = any(n.get("required") for n in newer) and not any(_heading(n, found) for n in newer) \
+                and heading is not None
+        elif spec["id"] in older and _heading(older[spec["id"]], found):
             required = False
-        if label not in found:
+        if heading is None:
             values[spec["id"]] = empty
             if required:
                 problems.append(f"{label}: the section is missing; keep the heading \"### {label}\"")
             continue
-        text = _COMMENT_RE.sub("", found[label]).strip()
+        text = _COMMENT_RE.sub("", found[heading]).strip()
         if text.casefold() in markers:
             text = ""
         if spec["type"] == "checkboxes":
@@ -305,10 +341,14 @@ def check(body: str, schema: dict) -> tuple[dict[str, Any], list[str]]:
             problems.append(f"{label}: write at least {spec['min_length']} characters. {expect}")
         else:
             values[spec["id"]] = text
-    for spec in older.values():
-        newer = by_id[spec["legacy_of"]]
-        if spec["label"] in found and newer["label"] in found:
-            problems.append(f"### {newer['label']} replaced ### {spec['label']}; keep only ### {newer['label']}")
+    for spec in flat:
+        newer = [by_id[i] for i in _replaces(spec)]
+        if newer and _heading(spec, found) and any(_heading(n, found) for n in newer):
+            names = " and ".join(f"### {n['label']}" for n in newer)
+            problems.append(f"{names} replaced ### {spec['label']}; keep only {names}")
+        for before in _labels(spec)[1:]:
+            if before in found and spec["label"] in found:
+                problems.append(f"### {spec['label']} replaced ### {before}; keep only ### {spec['label']}")
     for spec in flat:
         for other, value in (spec.get("required_when") or {}).items():
             if values.get(other) == value and not values.get(spec["id"]):
@@ -331,24 +371,31 @@ def request(values: dict[str, Any], database: dbmod.Database) -> dict[str, Any]:
     """The checked values the commands use. ``image``, ``work_dir``, ``port``, ``by`` and ``note`` are not request
     fields: a run started from a comment sets them from intake/launch.yml, and ``issue``, ``plan_id`` and ``plan_hash``
     from the issue and the plan record its start comment names. ``objective`` is the one the plan is made with: a request
-    filed before the Deployment goal field keeps its Objective, and a goal plans with its GOAL_OBJECTIVES entry."""
+    filed before the Deployment goal field keeps its Objective, and a goal plans with its GOAL_OBJECTIVES entry.
+    ``source_path`` and ``output_path`` come from the two path fields, or from the "Source:" and "Output:" lines of a
+    request filed before them; ``paths`` and ``images`` are the text of the sections such a request has instead of the
+    path and image fields."""
     device = database.require("device", values["device"])
     objective = values.get("objective") or GOAL_OBJECTIVES[values["goal"]]
+    given = request_paths(values.get("paths"))
     return {
         "model": values["model"], "revision": values.get("revision"), "device": device["id"], "arch": device["arch"],
         "tp": int(values["tp"]) if values.get("tp") else None, "goal": values.get("goal"), "objective": objective,
         "action": values["action"],
         "pipeline": values.get("pipeline"), "preferences": values.get("preferences"), "acceptance": values.get("acceptance"),
-        "validation": values.get("validation") or [], "reference": values.get("reference"), "machine": values.get("machine"),
-        "gpus": values.get("gpus"), "paths": values.get("paths"), "images": values.get("images"),
-        "allowed": values.get("allowed_ops") or [], "notes": values.get("notes"),
+        "validation": values.get("validation") or [], "machine": values.get("machine"), "gpus": values.get("gpus"),
+        "source_path": values.get("source_path") or given.get("source"),
+        "output_path": values.get("output_path") or given.get("output"), "paths": values.get("paths"),
+        "quant_image": values.get("quant_image"), "eval_image": values.get("eval_image"), "images": values.get("images"),
+        "allowed": values.get("allowed_ops") or [], "upload_repo": values.get("upload_repo"), "notes": values.get("notes"),
         "image": None, "work_dir": None, "port": None, "by": None, "note": None, "plan_edits": [],
         "issue": None, "plan_id": None, "plan_hash": None,
     }
 
 
 def request_paths(text: str | None) -> dict[str, str]:
-    """The ``Source: /path`` and ``Output: /path`` lines of the paths field. Other wording is left to the agent."""
+    """The ``Source: /path`` and ``Output: /path`` lines of the Paths on the target machine section of a request filed
+    before the two path fields. Other wording is left to the agent."""
     return {m.group(1).lower(): m.group(2) for m in _PATH_LINE_RE.finditer(text or "")}
 
 
@@ -396,24 +443,16 @@ def commands(req: dict[str, Any]) -> list[dict[str, Any]]:
         steps.append({"where": "local", "needs": None, "command": f"{CLI} compat {plan} --analysis {analysis}"})
     if req["action"] != "quantize":
         return steps
-    given = request_paths(req.get("paths"))
-    source = q(given.get("source") or f"{MOUNT}/{short}")
-    output = q(given.get("output") or f"{MOUNT}/{short}-{req['device']}")
-    reference = ""
-    if "compare" in req["validation"] and req.get("reference"):
-        reference = req["reference"]
-        if HF_ID_RE.fullmatch(reference):
-            local = f"{MOUNT}/{reference.split('/')[-1]}"
-            steps.append({"where": "host", "needs": "download", "command": f"hf download {q(reference)} --local-dir {local}"})
-            reference = local
+    source = q(req.get("source_path") or f"{MOUNT}/{short}")
+    output = q(req.get("output_path") or f"{MOUNT}/{short}-{req['device']}")
     steps.append({"where": "host", "needs": "download", "command": f"hf download {q(req['model'])}{revision} --local-dir {source}"})
     job = f"run/{name}-{req['device']}{_issue_suffix(req)}"
-    flags = (f" --reference {q(reference)}" if reference else "") + (f" --image {q(req['image'])}" if req.get("image") else "") \
+    flags = (f" --image {q(req['image'])}" if req.get("image") else "") \
         + (f" --work-dir {q(req['work_dir'])}" if req.get("work_dir") else "")
     steps.append({"where": "local", "needs": None, "command": f"{CLI} generate {plan} --analysis {analysis} --model-path {source} "
                                                               f"--output-path {output} --job-dir {job}{flags}"})
     host = ["preflight"] + (["min"] if req.get("pipeline") in ("ptpc_convert", "quark_file2file") else []) + ["quantize", "check"] \
-        + (["compare"] if reference else []) + (["eval"] if "gsm8k" in req["validation"] else [])
+        + (["eval"] if "gsm8k" in req["validation"] else [])
     gpus = f"GPUS={req['gpus']} " if req.get("gpus") else ""
     port = f"PORT={int(req['port'])} " if req.get("port") else ""
     steps += [{"where": "host", "needs": "run", "command": f"{gpus}{port if step == 'eval' else ''}./run.sh {step}"} for step in host]

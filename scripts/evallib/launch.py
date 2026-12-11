@@ -30,7 +30,8 @@ LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
 REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
 RUN_URL_RE = re.compile(r"https://cursor\.com/agents/[A-Za-z0-9_-]+")
 PLACEHOLDERS = {"model", "device", "pipeline", "issue"}
-FREE_TEXT = ("revision", "preferences", "acceptance", "reference", "paths", "images", "notes")
+FREE_TEXT = ("revision", "preferences", "acceptance", "source_path", "output_path", "paths", "quant_image", "eval_image",
+             "images", "notes")
 MAX_COMMENT = 60000
 
 QUERY = """
@@ -98,6 +99,9 @@ def load_settings(schema: dict, root: Path = REPO_ROOT) -> dict:
     models = whitelist.get("models")
     if not isinstance(models, list) or not all(isinstance(m, str) and intake.HF_ID_RE.fullmatch(m) for m in models):
         problems.append("whitelist.models must list HuggingFace ids")
+    repos = whitelist.get("upload_repos")
+    if not isinstance(repos, list) or not all(isinstance(r, str) and intake.HF_ID_RE.fullmatch(r) for r in repos):
+        problems.append("whitelist.upload_repos must list HuggingFace repository ids")
     gpus = whitelist.get("gpus")
     if not isinstance(gpus, list) or not all(isinstance(g, int) and not isinstance(g, bool) and 0 <= g <= 7 for g in gpus):
         problems.append("whitelist.gpus must list GPU indices from 0 to 7")
@@ -219,7 +223,7 @@ def layout_reasons(body: str, schema: dict) -> list[str]:
     text = body.replace("\r\n", "\n")
     if "<!--" in text:
         out.append("The body has an HTML comment, which GitHub does not show")
-    specs = {f["label"]: f for f in intake.fields(schema)}
+    specs = intake.headings(schema)
     found, _ = intake.sections(text)
     first = next((i for i, line in enumerate(text.split("\n")) if intake._HEADING_RE.match(line)), None)
     if any(line.strip() for line in text.split("\n")[:first]):
@@ -272,6 +276,12 @@ def scope(body: str, values: dict, settings: dict, schema: dict) -> list[str]:
     for fid, key in (("validation", "validation"), ("allowed_ops", "allowed_ops")):
         if not set(values.get(fid) or []) <= set(wl[key]):
             out.append(f"{label(fid)}: only these may be ticked: {options(fid, wl[key])}")
+    repo, upload = values.get("upload_repo"), "upload" in (values.get("allowed_ops") or [])
+    if repo and not upload:
+        out.append(f"{label('upload_repo')}: must be empty unless {options('allowed_ops', ['upload'])} is ticked")
+    elif upload and repo not in wl["upload_repos"]:
+        out.append(f"{label('upload_repo')}: {'empty' if not repo else 'not on the whitelist'}; an upload may go only to "
+                   f"{'; '.join(wl['upload_repos']) or 'no repository'}")
     for fid in FREE_TEXT:
         if values.get(fid):
             out.append(f"{label(fid)}: must be empty")
@@ -283,7 +293,7 @@ def run_request(req: dict, settings: dict, issue: int, start: dict) -> dict:
     machine = settings["machines"][req["machine"]]
     fill = {"model": req["model"].split("/")[-1], "device": req["device"], "pipeline": req["pipeline"], "issue": int(issue)}
     out = dict(req)
-    out.update(paths=f"Source: {machine['source'].format(**fill)}\nOutput: {machine['output'].format(**fill)}",
+    out.update(source_path=machine["source"].format(**fill), output_path=machine["output"].format(**fill),
                image=machine["image"], work_dir=machine["work_dir"].format(**fill), port=machine["port"],
                by=start["author"], note=f"start comment {start['id']} on issue #{int(issue)}")
     return out
