@@ -413,18 +413,28 @@ def scope(body: str, values: dict, settings: dict, schema: dict, issue: int | No
     return out
 
 
-def plan_scope(values: dict, settings: dict, schema: dict, pipeline: str | None, tp: int | None) -> list[str]:
+def plan_scope(values: dict, settings: dict, schema: dict, pipeline: str | None, tp: int | None,
+               plan_id: str | None = None) -> list[str]:
     """Why the run of a plan with ``pipeline`` and TP ``tp`` does not fit the whitelist, for what the request leaves to the
     plan: with the Pipeline field empty, the plan's pipeline and the Quantization image it needs, and with Tensor parallel
     size and the GPU field empty, how many GPUs the TP needs. ``pipeline`` is None when there is no plan, and ``tp`` when
-    the plan's TP is not known."""
+    the plan's TP is not known. ``plan_id`` names the plan in the reasons."""
     wl = settings["whitelist"]
     label, options = _labels(schema)
     machine = machine_settings(values, settings)
+    plan = f"plan {plan_id}" if plan_id else "the plan"
     out = []
     if not values.get("pipeline"):
-        if pipeline not in wl["pipelines"]:
-            why = f"the plan uses {pipeline}, which is not on the whitelist" if pipeline else "there is no plan to take it from"
+        if pipeline == "none":
+            out.append(f"{label('pipeline')}: {plan} keeps every layer in its source format, so there is nothing to quantize; "
+                       f"comment one of the plan report's {planreport.PLAN_KEYWORD} lines that quantizes a layer type, or "
+                       f"{planreport.RESET_COMMAND} for the recommended plan, then start the new plan")
+        elif pipeline == "existing":
+            out.append(f"{label('pipeline')}: empty, and {plan} downloads a published checkpoint that already has its layout "
+                       "(existing) instead of quantizing, which is not on the whitelist; to quantize, choose one in the "
+                       f"Pipeline field: {options('pipeline', wl['pipelines'])}")
+        elif pipeline not in wl["pipelines"]:
+            why = f"{plan} uses {pipeline}, which is not on the whitelist" if pipeline else "there is no plan to take it from"
             out.append(f"{label('pipeline')}: empty, and {why}; choose {options('pipeline', wl['pipelines'])}")
         elif machine:
             out += _quant_image_reasons(values, machine, pipeline, label)
@@ -623,7 +633,7 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
     if req.get("pipeline") and pipeline != req["pipeline"]:
         return result("none", [f"plan {record['id']} cannot use the pipeline the request names ({req['pipeline']}); change a "
                                "layer type or the Pipeline field, then start the new plan"], start, req)
-    late = plan_scope(values, settings, schema, pipeline, rebuilt.get("tp"))
+    late = plan_scope(values, settings, schema, pipeline, rebuilt.get("tp"), record["id"])
     if late:
         return result("wait", late + _elsewhere_reason(values, here, settings, schema), start, req)
     if here is not None and here != req.get("machine"):

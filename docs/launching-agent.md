@@ -160,7 +160,9 @@ the recorded commit, it rebuilds the plan with that too. When either hash differ
 workflow has posted a newer plan by then), and so does a changed database or model; the owner starts the newest plan. A
 plan whose pipeline is not the one the request names does not start either. What the request leaves to the plan is
 checked once the plan rebuilds: with the Pipeline field empty, the plan's pipeline must be on the whitelist, and with no
-TP and no GPUs given, the plan's TP must not need more GPUs than the machine allows; otherwise the run waits.
+TP and no GPUs given, the plan's TP must not need more GPUs than the machine allows; otherwise the run waits. A plan that
+keeps every layer in its source format (`none`) has nothing to quantize, and one that downloads a published checkpoint
+with its layout (`existing`) quantizes nothing; each waits with a reason that says so and how to change the plan.
 
 When the plan rebuilds, the check writes it to `run/plans/<model>-<device>-issue<N>.yml`, and the run uses that file: it
 does not run `recommend`, `plan set` or `plan set-pipeline` again, and its second step `plan hash <plan> --expect <hash>`
