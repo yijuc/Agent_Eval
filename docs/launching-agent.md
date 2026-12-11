@@ -19,10 +19,12 @@ whitelist it applies, and the Automation that would start such runs once it is s
    /run-quant plan 7-1
    ```
 
-3. The Automation starts an agent on hjbog1 with the instructions in
-   [agent/automation-instructions.md](../agent/automation-instructions.md). Its first real step is
-   `launch check`, which reads the issue's record with `gh`, rebuilds the named plan, decides, and
-   answers on the issue.
+3. The Automation starts an agent with the instructions in
+   [agent/automation-instructions.md](../agent/automation-instructions.md), on Cursor's cloud or on
+   a self-hosted machine, as its settings say. Its first real step is `launch check`, which reads the
+   issue's record with `gh`, rebuilds the named plan, decides, and answers on the issue. The run
+   quantizes only on a machine that can run the job
+   ([What a run that starts does](#what-a-run-that-starts-does)).
 
 The comment only asks for a start. The launch check decides from the record GitHub keeps: who wrote
 each comment, who edited it, and when the issue body was last edited. It never quotes the issue
@@ -58,7 +60,7 @@ way the launch check builds it: `recommend` for the request's device, objective 
 the Objective of a request filed before that field) and TP (the request's TP, else the number of GPUs it lists), then the
 plan edits, then the request's pipeline. The goal itself is not part of the plan, so it does not change the hash. The model is
 analyzed from the files of its Hub repository only, never with a local transformers install, so the
-workflow and hjbog1 get the same plan.
+workflow and the run get the same plan, wherever the run is.
 
 The workflow's concurrency group (`intake-check-<issue>`) runs one job per issue at a time, and the
 job posts the plan comment before it updates the status comment. A job cancelled after it posted the
@@ -261,22 +263,30 @@ plan's revision, `plan hash` against the plan's hash, estimate, download at the 
 `GPUS=<gpus> ./run.sh preflight`, `min` (for `ptpc_convert` and `quark_file2file`), `quantize`,
 `check`, and `GPUS=<gpus> PORT=31000 ./run.sh eval` when GSM8K is ticked, and last `record`. The
 eval asks the first 200 GSM8K test questions (gsm8k-200). `generate` fixes that count in the job's
-`env.sh`, so neither the request nor a comment changes it. The agent runs the commands in that
-order and stops at the first failure. It posts three comments through
-`launch reply`: the plan, the quantization result, and the GSM8K result with the database proposal,
-which stays pending until a person applies it. It never runs `db apply`, pushes or opens a pull
-request.
+`env.sh`, so neither the request nor a comment changes it.
 
-Each run works in its own export of `main` under `run/launch/` of the checkout on hjbog1, so a
-change merged during a run does not change it. The export stays after the run with the job, its
-results and the proposal. The run's files have the issue number in their names
+The agent runs them only on a machine that can run the job: the run's checkout is
+`/mnt/md0/yijuchen/Agent_Quant`, because the jobs' containers see only `/mnt/md0`, Docker works,
+and a ROCm GPU is visible. Elsewhere, for example on Cursor's cloud, it runs none of them, not even
+the local ones, and posts that the check passed but the run waits for a self-hosted GPU machine.
+Running the request then takes a new start comment, because the check has answered the old one.
+
+On a machine that can run the job, the agent runs the commands in the order printed and stops at
+the first failure. It posts three comments through `launch reply`: the plan, the quantization
+result, and the GSM8K result with the database proposal, which stays pending until a person applies
+it. It never runs `db apply`, pushes or opens a pull request.
+
+Each run works in its own export of `main` under `run/launch/` of its checkout, so a change merged
+during a run does not change it. The checkout is `/mnt/md0/yijuchen/Agent_Quant` when the machine
+has it and the agent can write in it, and otherwise the one the agent was started in. The export
+stays after the run with the job, its results and the proposal. The run's files have the issue number in their names
 (`run/analysis/<model>-issue<N>.json`, `run/plans/<model>-<device>-issue<N>.yml`,
 `run/<model>-<device>-issue<N>/`), so runs for two issues never write the same file.
 
 ## Comments from a run
 
-A run posts under the account `gh` is logged in as on hjbog1, which is an owner's. So a run's
-comment must never contain `/run-quant` or an `@` mention of a Cursor, Codex or Claude account:
+A run posts under the account `gh` is logged in as where it runs, which on a self-hosted machine is
+an owner's. So a run's comment must never contain `/run-quant` or an `@` mention of a Cursor, Codex or Claude account:
 such a comment could start another run, and the keyword would count as the owner's start comment.
 `launch reply` refuses both, and so does `launch check` for what it posts. The `intake-check`
 comment and the plan comments, posted by `github-actions[bot]`, describe the start comment as
@@ -290,24 +300,28 @@ own comment it counts as a start comment.
 
 ## Setting up the Automation
 
-Not done yet. Prerequisites on hjbog1:
+Not done yet. Where the Automation runs decides what its runs can do:
 
-- A Cursor worker (My Machines) whose registered directory is a checkout of this repository under
-  `/mnt/md0/yijuchen`, for example `/mnt/md0/yijuchen/Agent_Quant`, and from which
-  `git fetch origin` works.
-- `gh auth login` as `yijuc`, with access to read issues and comment on this repository.
-- Python 3 with PyYAML, Docker, and the image in `intake/launch.yml`.
+- On Cursor's cloud, the default, a run does the launch check and stops: the cloud has no GPU and no
+  `/mnt/md0`. Its `gh` must be able to read the issue and comment on it; otherwise the check's
+  answer appears only in the run's conversation.
+- A run that quantizes needs a self-hosted machine (My Machines) whose worker is online, with:
+  - a checkout of this repository at `/mnt/md0/yijuchen/Agent_Quant` that the worker's shell can
+    write in and from which `git fetch origin` works. The agent uses it wherever the worker started
+    the agent, because the jobs' containers see only `/mnt/md0`;
+  - `gh auth login` as `yijuc`, with access to read issues and comment on this repository;
+  - Python 3 with PyYAML, Docker, a ROCm GPU, and the image in `intake/launch.yml`.
 
 Then create an automation at [cursor.com/automations](https://cursor.com/automations):
 
 | Setting | Value | Notes |
 |---|---|---|
 | Repository | `yijuc/Agent_Quant` | |
-| Where it runs | Remote Machines, My Machines, the hjbog1 worker | The default is Cloud, which cannot reach hjbog1 |
+| Where it runs | Cloud for the launch check only; to quantize, Remote Machines, My Machines, a machine as above | The agent checks what the machine has; it never picks or reaches another machine |
 | Trigger | A comment on a GitHub issue | GitHub has no "issue opened" trigger |
 | Keyword | `/run-quant` | |
 | by | Me | See below |
-| Agent Instructions | The text of [agent/automation-instructions.md](../agent/automation-instructions.md) below its line | Paste it again whenever that file changes |
+| Agent Instructions | The text of [agent/automation-instructions.md](../agent/automation-instructions.md) below its line | Paste it again whenever that file changes: a run also follows the file on `main`, and the stricter of the two holds |
 | Run as | Me | Runs are billed to the creator. Allow Personal Machines must be on for a My Machines worker |
 
 **The by setting is not the safeguard of this process; the launch check is.** With by set to
@@ -361,5 +375,10 @@ does not.
   newer than the last body edit anyway.
 - An edit of the issue during a run does not change the run, and does not stop it; yijuchen stops a
   run in its conversation.
+- The check does not know which machine the run is on. The commands it prints use the settings that
+  `intake/launch.yml` gives the request's machine (today only hjbog1: its paths, image, port and
+  GPUs 4-7); the run uses them on the machine the Automation runs on, and the "Run started" comment
+  names the request's machine. Point the Automation only at a machine with that layout. The steps
+  there refuse busy GPUs and a port in use, and `preflight` refuses a missing image.
 - The GPUs of hjbog1 are shared. The steps refuse busy GPUs and ports, but they cannot keep another
   project from taking a GPU between two steps.
