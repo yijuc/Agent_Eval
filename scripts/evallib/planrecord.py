@@ -132,7 +132,10 @@ def database_at(commit: str, root: Path = REPO_ROOT) -> tuple[dbmod.Database, Pa
         raise QuantError("the plan records no database commit")
     tmp = Path(tempfile.mkdtemp(prefix="aq-db-"))
     try:
-        archive = subprocess.run(["git", "-C", str(root), "archive", "--format=tar", commit, "db"], capture_output=True, timeout=120)
+        # git archive reads `db` relative to the directory it runs in, and a run's export lies below the top of the checkout.
+        top = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=30)
+        where = top.stdout.strip() if top.returncode == 0 else str(root)
+        archive = subprocess.run(["git", "-C", where, "archive", "--format=tar", commit, "db"], capture_output=True, timeout=120)
         if archive.returncode != 0:
             raise QuantError(f"commit {commit[:12]} of the database is not in this checkout; fetch main and try again")
         unpack = subprocess.run(["tar", "-x", "-C", str(tmp)], input=archive.stdout, capture_output=True, timeout=120)
