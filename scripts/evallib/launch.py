@@ -36,7 +36,8 @@ PLACEHOLDERS = {"model", "device", "pipeline", "issue"}
 FREE_TEXT = ("revision", "preferences", "acceptance", "paths", "images", "notes")
 # Every job container mounts MOUNT and shares the host's /dev/shm (docker run --ipc=host).
 SEEN_DIRS = (intake.MOUNT + "/", "/dev/shm/")
-MACHINE_KEYS = ("gpus", "quant_images", "eval_images", "source_dirs", "output_dirs", "source", "output", "work_dir", "port")
+SEEN_ROOTS = (intake.MOUNT, "/dev/shm")
+MACHINE_KEYS = ("models", "gpus", "quant_images", "eval_images", "source_dirs", "output_dirs", "source", "output", "work_dir", "port")
 PLAIN_PATH_RE = re.compile(r"(/[A-Za-z0-9._-]+)+")
 MAX_COMMENT = 60000
 
@@ -101,6 +102,10 @@ def _machine_problems(name: str, machine: dict, specs: dict, pipelines: list[str
         out.append(f"{name}.image was split into quant_images, per pipeline, and eval_images")
     elif unknown:
         out.append(f"{name} has settings that intake/launch.yml does not use: {', '.join(unknown)}")
+    models = machine.get("models")
+    if models is not None and models != ["*"] \
+            and not (isinstance(models, list) and all(isinstance(m, str) and intake.HF_ID_RE.fullmatch(m) for m in models)):
+        out.append(f"{name}.models must be [\"*\"] or list HuggingFace ids")
     gpus = machine.get("gpus")
     if not isinstance(gpus, list) or not gpus or len(set(map(str, gpus))) != len(gpus) \
             or not all(isinstance(g, int) and not isinstance(g, bool) and 0 <= g <= 7 for g in gpus):
@@ -115,7 +120,7 @@ def _machine_problems(name: str, machine: dict, specs: dict, pipelines: list[str
     for key in ("source_dirs", "output_dirs"):
         dirs = machine.get(key)
         if not isinstance(dirs, list) or not dirs \
-                or not all(isinstance(d, str) and plain_path(d) and d.startswith(SEEN_DIRS) for d in dirs):
+                or not all(isinstance(d, str) and plain_path(d) and (d in SEEN_ROOTS or d.startswith(SEEN_DIRS)) for d in dirs):
             out.append(f"{name}.{key} must list directories under {intake.MOUNT} or /dev/shm, the directories the job's "
                        "containers see")
     for key in ("source", "output", "work_dir"):
@@ -345,6 +350,15 @@ def _quant_image_reasons(values: dict, machine: dict, pipeline: str, label: Call
     return []
 
 
+def model_allowed(values: dict, wl: dict, machine: dict | None) -> bool:
+    """Whether the request's model is whitelisted: on the machine's own ``models`` when it has them (["*"] is any model),
+    else on the whitelist's."""
+    models = (machine or {}).get("models")
+    if models is not None:
+        return models == ["*"] or values.get("model") in models
+    return values.get("model") in wl["models"]
+
+
 def _shown(values: dict, wl: dict, issue: Any) -> dict:
     """What a reason fills into a machine's path templates: the request's model, device and pipeline where they matched
     the whitelist exactly, and the issue number; else the template's own placeholder. So a reason never repeats text from
@@ -363,8 +377,10 @@ def scope(body: str, values: dict, settings: dict, schema: dict, issue: int | No
     wl = settings["whitelist"]
     label, options = _labels(schema)
     out = layout_reasons(body, schema)
-    if values.get("model") not in wl["models"]:
-        out.append(f"{label('model')}: not on the whitelist, which has only {_listed(wl['models'], 'and')}")
+    machine = machine_settings(values, settings)
+    if not model_allowed(values, wl, machine):
+        listed = machine.get("models") if machine and machine.get("models") else wl["models"]
+        out.append(f"{label('model')}: not on the whitelist, which has only {_listed(listed, 'and')}")
     goal = ("objective", "objectives") if values.get("objective") else ("goal", "goals")
     for fid, key in (("device", "devices"), goal, ("action", "actions")):
         if values.get(fid) not in wl[key]:
@@ -372,7 +388,6 @@ def scope(body: str, values: dict, settings: dict, schema: dict, issue: int | No
     if values.get("pipeline") and values["pipeline"] not in wl["pipelines"]:
         out.append(f"{label('pipeline')}: not on the whitelist; choose {options('pipeline', wl['pipelines'])}, "
                    "or leave it empty for the plan's")
-    machine = machine_settings(values, settings)
     if machine is None:
         out.append(f"{label('machine')}: not on the whitelist, which has only {_listed(wl['machines'], 'and')}")
     else:

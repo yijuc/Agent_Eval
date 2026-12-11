@@ -93,6 +93,8 @@ machines:
     work_dir: /mnt/md0/yijuchen/agent-quant-work/issue{issue}
     port: 31000
   hjbog2:
+    # Any model, and any path under /mnt/md0 or /dev/shm.
+    models: ["*"]
     gpus: [0, 1, 2, 3, 4, 5, 6, 7]
     quant_images:
       ptpc_convert:
@@ -103,8 +105,8 @@ machines:
     eval_images:
       - rocm/ali-private:ubuntu22.04_rocm10.0.0_cp310_torch2.12.0_sglang_3a2925fe_aiter_1bcbf924_20261204
     # /dev/shm is memory and is emptied when the machine restarts.
-    source_dirs: [/dev/shm/models, /mnt/md0/yijuchen/models]
-    output_dirs: [/mnt/md0/yijuchen/aq, /dev/shm/models]
+    source_dirs: [/dev/shm, /mnt/md0]
+    output_dirs: [/dev/shm, /mnt/md0]
     source: /dev/shm/models/{model}
     output: /mnt/md0/yijuchen/aq/{model}-{device}-{pipeline}-issue{issue}
     work_dir: /mnt/md0/yijuchen/agent-quant-work/issue{issue}
