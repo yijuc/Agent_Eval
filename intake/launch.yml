@@ -40,7 +40,8 @@ whitelist:
   actions: [review]
   # Validation: GSM8K may be ticked or not; nothing else may be ticked.
   validation: [gsm8k]
-  # Allowed operations: these may be ticked or not; uploading and pull requests may not be ticked.
+  # Allowed operations: these may be ticked, and Run must be (a run started from a comment
+  # quantizes, and every job step needs it); uploading and pull requests may not be ticked.
   allowed_ops: [download, run]
   # HuggingFace repo (only if Upload is checked): empty unless Upload is ticked, and then exactly one
   # of these. Upload is never on allowed_ops, so a request that ticks it still waits for the

@@ -435,6 +435,9 @@ def scope(body: str, values: dict, settings: dict, schema: dict, issue: int | No
     for fid, key in (("validation", "validation"), ("allowed_ops", "allowed_ops")):
         if not set(values.get(fid) or []) <= set(wl[key]):
             out.append(f"{label(fid)}: only these may be ticked: {options(fid, wl[key])}")
+    if "run" not in (values.get("allowed_ops") or []):
+        out.append(f"{label('allowed_ops')}: tick {options('allowed_ops', ['run'])}; a run started from a comment quantizes, "
+                   "and without it every job step is not allowed")
     repo, upload = values.get("upload_repo"), "upload" in (values.get("allowed_ops") or [])
     if repo and not upload:
         out.append(f"{label('upload_repo')}: must be empty unless {options('allowed_ops', ['upload'])} is ticked")

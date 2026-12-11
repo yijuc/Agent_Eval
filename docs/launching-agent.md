@@ -220,7 +220,7 @@ request's Target machine, with its settings under `machines` in that file:
 | Validation | GSM8K ticked or not; nothing else ticked |
 | What to do | Recommend a plan and wait for review, the only choice of the form (or "... wait for my review", its wording before); the start comment runs the plan it names |
 | Deployment goal | Any of the four. A request filed before the field has an Objective instead, which may be any of the three |
-| Allowed operations | Download and Run, ticked or not; Upload and the pull request not ticked |
+| Allowed operations | Run ticked, since the run quantizes and every job step needs it; Download ticked or not; Upload and the pull request not ticked |
 | HuggingFace repo (only if Upload is checked) | Empty. Filled while Upload is not ticked, it is a reason to wait. With Upload ticked, which waits anyway, anything but `ginsongsong/DeepSeek-V4.1-Flash-FP4PTPC` (`whitelist.upload_repos`, matched exactly) is another reason. An upload still needs yijuchen's confirmation in the conversation of the run |
 | Tensor parallel size | Empty, or the number of GPUs listed; with none listed, at most the number the machine allows. Empty with no GPUs listed, the run uses the TP of the plan report, which must not need more GPUs than the machine allows |
 | Model source path, Model output path | Empty for the machine's default, or a path under one of its `source_dirs` or `output_dirs`, of letters, digits, `.`, `_`, `-` and `/` with no `.` or `..` part |
