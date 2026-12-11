@@ -96,7 +96,7 @@ machines:
     quant_images:
       ptpc_convert:
         - rocm/ali-private:ubuntu22.04_rocm10.0.0_cp310_torch2.12.0_sglang_3a2925fe_aiter_1bcbf924_20261204
-      # Built on hjbog2 from docker/quark.Dockerfile; a local tag in no registry.
+      # A local tag in no registry: build it on hjbog2 from docker/quark.Dockerfile before a Quark run.
       quark_file2file: [aq-quark-test:0.13]
       quark_ptq: [aq-quark-test:0.13]
     eval_images:

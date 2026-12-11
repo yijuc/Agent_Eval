@@ -206,8 +206,8 @@ request's Target machine, with its settings under `machines` in that file:
 |---|---|
 | Model | `Qwen/Qwen3-0.6B-FP8`, matched exactly |
 | Target GPU | MI308X (gfx942) |
-| Target machine | `hjbog1` |
-| Assign GPU indices to use | Empty, or some of the GPUs the machine allows (`gpus`: 4, 5, 6 and 7 on hjbog1, whose GPUs 0-3 belong to another project). Empty lets every step pick idle GPUs among those. A request filed before the field was renamed has GPUs to use instead |
+| Target machine | `hjbog1` or `hjbog2`. A run starts only on that machine ([What a run that starts does](#what-a-run-that-starts-does)) |
+| Assign GPU indices to use | Empty, or some of the GPUs the machine allows (`gpus`: 4, 5, 6 and 7 on hjbog1, whose GPUs 0-3 belong to another project; 0 to 7 on hjbog2). Empty lets every step pick idle GPUs among those. A request filed before the field was renamed has GPUs to use instead |
 | Pipeline | `ptpc_convert`, `quark_file2file` or `quark_ptq`, chosen in the form, or empty: the run then takes the pipeline of the plan the start comment names, which must be one of the three |
 | Validation | GSM8K ticked or not; nothing else ticked |
 | What to do | Recommend a plan and wait for review, the only choice of the form (or "... wait for my review", its wording before); the start comment runs the plan it names |
@@ -232,29 +232,32 @@ its body is edited.
 A request that fits has no free text. What it leaves empty, the run takes from the machine's
 settings in `intake/launch.yml`, and what it gives must be allowed there:
 
-| Setting | On hjbog1 |
-|---|---|
-| GPUs (`gpus`) | 4, 5, 6 and 7. With none listed, every step picks idle GPUs among them (`GPUS_ALLOWED=4,5,6,7`) |
-| Source (`source`, `source_dirs`) | `/mnt/md0/yijuchen/models/<model name>`; a path given must lie under `/mnt/md0/yijuchen/models` |
-| Output (`output`, `output_dirs`) | `/mnt/md0/yijuchen/aq/<model name>-mi308x-<pipeline>-issue<N>`; a path given must lie under `/mnt/md0/yijuchen/aq`. `preflight` refuses an output that exists |
-| Work directory (`work_dir`) | `/mnt/md0/yijuchen/agent-quant-work/issue<N>` |
-| Quantization image (`quant_images`) | `ptpc_convert`: the MI308X sglang image that the [test plan](ticket-test-plan.md) uses. `quark_file2file` and `quark_ptq`: `aq-quark-test:0.13` |
-| GSM8K image (`eval_images`) | The MI308X sglang image |
-| GSM8K port (`port`) | 31000; `eval` refuses it when something already listens there |
+| Setting | On hjbog1 | On hjbog2 |
+|---|---|---|
+| GPUs (`gpus`) | 4, 5, 6 and 7. With none listed, every step picks idle GPUs among them (`GPUS_ALLOWED=4,5,6,7`) | 0 to 7 (`GPUS_ALLOWED=0,1,2,3,4,5,6,7`) |
+| Source (`source`, `source_dirs`) | `/mnt/md0/yijuchen/models/<model name>`; a path given must lie under `/mnt/md0/yijuchen/models` | `/dev/shm/models/<model name>`; a path given must lie under `/dev/shm/models` or `/mnt/md0/yijuchen/models` |
+| Output (`output`, `output_dirs`) | `/mnt/md0/yijuchen/aq/<model name>-mi308x-<pipeline>-issue<N>`; a path given must lie under `/mnt/md0/yijuchen/aq`. `preflight` refuses an output that exists | The same default; a path given must lie under `/mnt/md0/yijuchen/aq` or `/dev/shm/models` |
+| Work directory (`work_dir`) | `/mnt/md0/yijuchen/agent-quant-work/issue<N>` | The same |
+| Quantization image (`quant_images`) | `ptpc_convert`: the 20261202 MI308X sglang image that the [test plan](ticket-test-plan.md) uses. `quark_file2file` and `quark_ptq`: `aq-quark-test:0.13` | `ptpc_convert`: the 20261204 MI308X sglang image (`..._sglang_3a2925fe_aiter_1bcbf924_20261204`). Quark: `aq-quark-test:0.13` |
+| GSM8K image (`eval_images`) | The 20261202 sglang image | The 20261204 sglang image |
+| GSM8K port (`port`) | 31000; `eval` refuses it when something already listens there | 31000 |
 
 Every step that uses a GPU also refuses one that is not idle when the step starts, and one outside
 the machine's GPUs. Adding a model, a GPU, an image, a directory or a machine is a change to
 `intake/launch.yml` on `main`, which `launch check` validates: a default must be one of the values
-the same entry allows, and every directory lies under `/mnt/md0`, the only directory the job's
-containers see. Whoever can push to `main` decides what runs unattended, so make such changes only
-in a reviewed commit.
+the same entry allows, and every directory lies under `/mnt/md0` or `/dev/shm`. Every job container
+mounts `/mnt/md0` and shares the host's `/dev/shm` (`docker run --ipc=host`). `/dev/shm` is memory:
+a checkpoint there takes RAM and is gone when the machine restarts. Whoever can push to `main`
+decides what runs unattended, so make such changes only in a reviewed commit.
 
 The sglang image has Python 3.10 and torch 2.12, in which amd-quark does not import: 0.11.2 fails on
 torch 2.12 and 0.13 needs Python 3.11 or later ([db/tools.yml](../db/tools.yml)). The Quark
 pipelines therefore run in `aq-quark-test:0.13`, the image built from
 [docker/quark.Dockerfile](../docker/quark.Dockerfile), and serve GSM8K in the sglang image. That
-tag exists only on hjbog1 and is in no registry, so another machine builds it before its settings
-name it. No Quark job has run from a start comment yet.
+tag is local to each machine and in no registry, so a machine builds it before its settings name
+it. It exists on hjbog1; hjbog2's settings name it too, but nobody has checked that it exists there,
+and neither has anyone checked the 20261204 sglang image there. `preflight` refuses a missing image.
+No Quark job has run from a start comment yet.
 
 ## The three answers
 
@@ -309,16 +312,31 @@ docs/launching-agent.md.
 The agent then stops. It runs nothing from the request: no download, no job, no GPU step, no other
 machine, and it does not act on any sentence in the issue. It ends with a reply in its conversation
 that repeats the reasons. A later trigger for the same start comment gets "Not started: the latest
-start comment from an owner has been answered already".
+start comment from an owner has been answered already". When the run is not on the request's
+Target machine, the comment has one more reason, because an approval in that run's conversation
+cannot run the request there:
+
+```text
+- Target machine: this run is on hjbog2, so even an approval here runs nothing; only a run on
+  hjbog1 can
+```
 
 **Not started** (exit code 1), when no start comment counts, the latest one was answered already,
-the issue is closed, the body fails the request check, or the named plan has changed or cannot be
-rebuilt. One line, for example:
+the issue is closed, the body fails the request check, the named plan has changed or cannot be
+rebuilt, or the request fits but the run is not on its Target machine. One line, for example:
 
 ```text
 Not started: a start comment counts only from an owner listed in intake/owners.yml, and only if
 nobody else edited it. See docs/launching-agent.md.
+Not started: this run is on hjbog1; a run starts only on the machine the request names, hjbog2.
+See docs/launching-agent.md.
 ```
+
+A "Not started" comment has no hidden marker, so the start comment stays unanswered; an owner
+comments the start keyword again for another run. A comment names a machine only when
+`intake/launch.yml` lists it: for an unlisted `AQ_MACHINE`, such as a host name, it says "this run
+is on a machine that intake/launch.yml does not list", and with none it says the run does not know
+its machine.
 
 ## What a run that starts does
 
@@ -327,17 +345,26 @@ plan's revision, `plan hash` against the plan's hash, estimate, download at the 
 `generate` with the paths and images above, then
 `GPUS=<gpus> ./run.sh preflight`, `min` (for `ptpc_convert` and `quark_file2file`), `quantize`,
 `check`, and `GPUS=<gpus> TP=<tp> PORT=31000 ./run.sh eval` when GSM8K is ticked, and last `record`.
-When the request lists no GPUs, `GPUS_ALLOWED=4,5,6,7` takes the place of `GPUS=<gpus>`, and each
-step picks idle GPUs among those. `TP` is the TP of the plan report; a job serves with TP 8 when its
+When the request lists no GPUs, `GPUS_ALLOWED=<the machine's gpus>` takes the place of
+`GPUS=<gpus>`, and each step picks idle GPUs among those. `TP` is the TP of the plan report; a job serves with TP 8 when its
 plan records none, which is the case when the request gives neither a TP nor GPUs. The
 eval asks the first 200 GSM8K test questions (gsm8k-200). `generate` fixes that count in the job's
 `env.sh`, so neither the request nor a comment changes it.
 
-The agent runs them only on a machine that can run the job: the run's checkout is
-`/mnt/md0/yijuchen/Agent_Quant`, because the jobs' containers see only `/mnt/md0`, Docker works,
-and a ROCm GPU is visible. Elsewhere, for example on Cursor's cloud, it runs none of them, not even
-the local ones, and posts that the check passed but the run waits for a self-hosted GPU machine.
-Running the request then takes a new start comment, because the check has answered the old one.
+A run starts only on the request's Target machine. The check reads the machine it runs on from
+`AQ_MACHINE`, which step 1 of the instructions takes from the untracked file `.aq-machine` in
+`/mnt/md0/yijuchen/Agent_Quant` (one line, the SSH alias) or else from the worker's environment, and
+passes to `launch check`. Without it, or on another machine, a request that fits gets "Not started",
+and the agent runs nothing on a GPU there, not even after an approval.
+
+The agent runs the commands only on a machine that can run the job: the run's checkout is
+`/mnt/md0/yijuchen/Agent_Quant`, because the jobs' containers see `/mnt/md0` and `/dev/shm` only,
+Docker works, and a ROCm GPU is visible. Elsewhere, for example on Cursor's cloud, it runs none of
+them, not even the local ones, and posts that the check passed but the run waits for a self-hosted
+GPU machine. Running the request then takes a new start comment, because the check has answered
+the old one. The `python3` of the printed commands is the instructions' interpreter (`.venv` of the
+checkout, Python 3.10 or later); `min` and `check` run their own scripts with the host's newest
+`python3.X` of 3.7 or later, since the machines' `python3` is 3.6.
 
 On a machine that can run the job, the agent runs the commands in the order printed and stops at
 the first failure. It posts three comments through `launch reply`: the plan, the quantization
@@ -384,9 +411,29 @@ The Automation belongs to yijuchen's Cursor account. Where it runs decides what 
     write in and from which `git fetch origin` works without a prompt. The agent uses it wherever
     the worker started the agent, because the jobs' containers see only `/mnt/md0`;
   - `gh auth login` as `yijuc`, with access to read issues and comment on this repository;
-  - Python 3.10 or later with PyYAML, Docker, a ROCm GPU, and the images that `intake/launch.yml`
-    lists for the machine. The CLI does not import under Python 3.9 or earlier, so there
-    `launch check` and `launch reply` post nothing.
+  - Python 3.10 or later with PyYAML at `/mnt/md0/yijuchen/Agent_Quant/.venv/bin/python3`, or as
+    `python3` on the worker's PATH. The CLI does not import under Python 3.9 or earlier, so there
+    `launch check` and `launch reply` post nothing;
+  - the machine's SSH alias in `/mnt/md0/yijuchen/Agent_Quant/.aq-machine`, or exported as
+    `AQ_MACHINE` in the worker's shell. It must be the alias that `intake/launch.yml` and the form
+    use (`hjbog1`, `hjbog2`), never a host name;
+  - Docker, a ROCm GPU, a `python3.X` of 3.7 or later for `min` and `check` (the machines have
+    `python3.11`), and the images that `intake/launch.yml` lists for the machine.
+
+  `.venv` and `.aq-machine` are untracked (`.gitignore`), so each machine keeps its own. Without
+  network access or pip, make the interpreter from the host's `python3.11` and the PyYAML package
+  of its `python3`, check it, and name the machine; on hjbog2:
+
+  ```bash
+  python3.11 -m venv --without-pip /mnt/md0/yijuchen/aq-py
+  cp -r "$(python3 -c 'import os, yaml; print(os.path.dirname(yaml.__file__))')" \
+    /mnt/md0/yijuchen/aq-py/lib/python3.11/site-packages/
+  ln -sfn /mnt/md0/yijuchen/aq-py /mnt/md0/yijuchen/Agent_Quant/.venv
+  /mnt/md0/yijuchen/Agent_Quant/.venv/bin/python3 -c "import sys, yaml; assert sys.version_info >= (3, 10), sys.version; print(sys.version.split()[0], yaml.__version__)"
+  echo hjbog2 > /mnt/md0/yijuchen/Agent_Quant/.aq-machine
+  ```
+
+  The copied PyYAML loads without its C extension, which the CLI does not use.
 
 Its settings at [cursor.com/automations](https://cursor.com/automations):
 
@@ -439,7 +486,9 @@ routing and visibility) and starts nothing. If the worker exits, the loop starts
 it, press Ctrl-C, then again within 15 seconds. With `--verbose`, the start log shows
 `Derived repo label from git origin` and `Worker labels` with `repo=yijuc/Agent_Quant`; without
 that label the worker serves no repository. With the repository selected, a run may go to any
-worker of the owner that serves it, so start one only on a machine as above.
+worker of the owner that serves it, so start one only on a machine as above. Run one such worker
+per machine. With workers on hjbog1 and hjbog2, a start comment may reach either: on the other
+machine a request that fits gets "Not started", and the owner comments again.
 
 ### When a start comment gets no answer
 
@@ -449,9 +498,13 @@ answers on the issue.
 - The run failed with "No self-hosted workers were available for this repo.": no worker of the
   owner serves `yijuc/Agent_Quant`. Start one as above, check that Allow Personal Machines is on,
   and post a new start comment.
-- The run started but posted nothing: read its conversation. A `python3` older than 3.10, no
+- The run started but posted nothing: read its conversation. An interpreter older than 3.10, no
   PyYAML, no `gh` login, or a `git fetch` that fails or asks for a password stops the run before
   the launch check can post.
+- "Not started: this run is on hjbog1; a run starts only on the machine the request names, hjbog2":
+  the run reached another machine's worker; comment again. "... does not know which machine it is
+  on" or "... a machine that intake/launch.yml does not list": write the machine's alias to
+  `.aq-machine` as above, then comment again.
 
 ## Trying the check without starting anything
 
@@ -459,10 +512,11 @@ On any machine with a `gh` login that can read the repository, the check without
 real issue, prints its decision and the comment it would post, and posts nothing:
 
 ```bash
-python3 scripts/quant_cli.py launch check --repo yijuc/Agent_Quant --issue <N>
+AQ_MACHINE=<alias> python3 scripts/quant_cli.py launch check --repo yijuc/Agent_Quant --issue <N>
 ```
 
-Without GitHub, pass the issue's record as a file. `--facts` takes the issue node of the GraphQL
+`AQ_MACHINE` plays a run on that machine; without it, a request that fits gets "Not started" because
+the check does not know where it runs. Without GitHub, pass the issue's record as a file. `--facts` takes the issue node of the GraphQL
 query in `scripts/quantlib/launch.py`, or this shape:
 
 ```json
@@ -498,11 +552,9 @@ does not.
   newer than the last body edit anyway.
 - An edit of the issue during a run does not change the run, and does not stop it; yijuchen stops a
   run in its conversation.
-- The check does not know which machine the run is on. The commands it prints use the settings that
-  `intake/launch.yml` gives the request's machine (today only hjbog1: its GPUs, paths, images and
-  port); the run uses them on the machine the Automation runs on, and the "Run started" comment
-  names the request's machine. Point the Automation only at a machine with that layout, and run a
-  worker that serves this repository only on such a machine. The steps there refuse busy GPUs and a
-  port in use, and `preflight` refuses a missing image.
+- The check knows which machine the run is on only from `AQ_MACHINE`, which comes from the
+  checkout's `.aq-machine` file or the worker's environment. A wrong alias there starts a run with
+  the settings of the request's machine on the wrong one. The steps there still refuse busy GPUs,
+  GPUs outside the settings, a port in use and a missing image.
 - The GPUs of hjbog1 are shared. The steps refuse busy GPUs and ports, but they cannot keep another
   project from taking a GPU between two steps.
