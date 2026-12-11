@@ -409,7 +409,7 @@ The Automation belongs to yijuchen's Cursor account. Where it runs decides what 
   this repository ([Starting the worker](#starting-the-worker)), with:
   - a checkout of this repository at `/mnt/md0/yijuchen/Agent_Quant` that the worker's shell can
     write in and from which `git fetch origin` works without a prompt. The agent uses it wherever
-    the worker started the agent, because the jobs' containers see only `/mnt/md0`;
+    the worker started the agent, because the jobs' containers see only `/mnt/md0` and `/dev/shm`;
   - `gh auth login` as `yijuc`, with access to read issues and comment on this repository;
   - Python 3.10 or later with PyYAML at `/mnt/md0/yijuchen/Agent_Quant/.venv/bin/python3`, or as
     `python3` on the worker's PATH. The CLI does not import under Python 3.9 or earlier, so there
