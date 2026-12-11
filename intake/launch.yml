@@ -28,12 +28,16 @@ whitelist:
   gpus: [4, 5, 6, 7]
   # Pipeline: the request names one of these.
   pipelines: [ptpc_convert, quark_file2file, quark_ptq]
-  # Objective: any of the three.
+  # Deployment goal: any of the four. A request filed before the form had it has an Objective
+  # instead, which may be any of the three.
+  goals: [max_throughput, min_latency, min_gpus, fixed_tp]
   objectives: [accuracy, balanced, memory]
-  # What to do: a start comment names a plan record (`/run-quant plan <issue>-<n>`) and runs that plan,
-  # so "Recommend a plan and wait for my review" and "Quantize with the recommended plan" both fit.
-  # "Use a published checkpoint" does not: it asks for another kind of run.
-  actions: [review, quantize]
+  # What to do: only "Recommend a plan and wait for review" (or "... wait for my review", its wording
+  # before), the one choice the form offers. The issue asks for a plan; the owner's start comment,
+  # which names a plan record (`/run-quant plan <issue>-<n>`), is the review and runs that plan.
+  # Requests filed earlier with "Quantize with the recommended plan" or "Use a published
+  # checkpoint" wait for the approver.
+  actions: [review]
   # Validation: GSM8K may be ticked or not; nothing else may be ticked.
   validation: [gsm8k]
   # Allowed operations: these may be ticked or not; uploading and pull requests may not be ticked.

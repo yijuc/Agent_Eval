@@ -24,17 +24,34 @@ _HEADING_RE = re.compile(r"^###\s+(.+?)\s*$")
 _TICK_RE = re.compile(r"^\s*[-*]\s*\[([ xX])\]\s*(.+?)\s*$")
 _PATH_LINE_RE = re.compile(r"^[ \t]*(source|output)[ \t]*:[ \t]*(/\S+)[ \t]*$", re.I | re.M)
 
+# The objective each Deployment goal plans with. The rules of `recommend` know objectives only, so until the search over
+# parallel layouts reads the goal itself, a goal's plan is the plan of its objective (docs/user-guide.md lists why).
+GOAL_OBJECTIVES = {"max_throughput": "balanced", "min_latency": "memory", "min_gpus": "memory", "fixed_tp": "balanced"}
+
 
 def fields(schema: dict) -> list[dict]:
+    """Every field a body may hold, including those the form no longer shows."""
     return [f for group in schema["issue_form"]["groups"] for f in group["fields"]]
 
 
+def form_fields(schema: dict) -> list[dict]:
+    """The fields the form and the template show."""
+    return [f for f in fields(schema) if not f.get("legacy_of")]
+
+
 def option_values(spec: dict) -> list[str]:
+    """The values of the options the form offers."""
     return list(spec.get("values") or spec.get("options") or [])
 
 
+def _choices(spec: dict) -> list[tuple[str, str]]:
+    """(option, value) of each choice a body may hold: the form's options, then those of requests filed earlier."""
+    legacy = spec.get("legacy_options") or []
+    return list(zip(spec.get("options") or [], option_values(spec))) + list(zip(legacy, spec.get("legacy_values") or legacy))
+
+
 def _option_for(spec: dict, value: str) -> str:
-    return spec["options"][option_values(spec).index(value)]
+    return next(option for option, v in _choices(spec) if v == value)
 
 
 def schema_problems(schema: dict) -> list[str]:
@@ -67,6 +84,22 @@ def schema_problems(schema: dict) -> list[str]:
                     problems.append(f"{where}: flagged option {option!r} is not an option")
         elif options:
             problems.append(f"{where}: only dropdown and checkboxes fields take options")
+        legacy = spec.get("legacy_options")
+        if legacy is not None:
+            if spec.get("type") != "dropdown" or not isinstance(legacy, list) or not legacy:
+                problems.append(f"{where}: legacy_options must list choices of a dropdown field")
+            elif "legacy_values" in spec and len(spec["legacy_values"]) != len(legacy):
+                problems.append(f"{where}: legacy_values must match legacy_options one to one")
+            elif set(legacy) & set(options or []):
+                problems.append(f"{where}: an option of the form cannot also be a legacy option")
+        elif "legacy_values" in spec:
+            problems.append(f"{where}: legacy_values needs legacy_options")
+        if "legacy_of" in spec:
+            newer = by_id.get(spec["legacy_of"])
+            if not newer or newer is spec or newer.get("legacy_of"):
+                problems.append(f"{where}: legacy_of names {spec['legacy_of']}, which is not a field of the form")
+            elif spec.get("required") or spec.get("required_when"):
+                problems.append(f"{where}: a field the form no longer shows cannot be required")
         if spec.get("pattern"):
             try:
                 re.compile(spec["pattern"])
@@ -76,7 +109,9 @@ def schema_problems(schema: dict) -> list[str]:
             target = by_id.get(other)
             if not target or target.get("type") != "dropdown":
                 problems.append(f"{where}: required_when names {other}, which is not a dropdown field")
-            elif value not in option_values(target):
+            elif target.get("legacy_of"):
+                problems.append(f"{where}: required_when names {other}, which the form no longer shows")
+            elif value not in [v for _, v in _choices(target)]:
                 problems.append(f"{where}: required_when value {value!r} is not a value of {other}")
     return problems
 
@@ -90,9 +125,12 @@ def load_schema(root: Path = REPO_ROOT) -> dict:
 
 
 def _requirement(spec: dict, schema: dict) -> str:
-    if spec.get("required_when"):
-        by_id = {f["id"]: f for f in fields(schema)}
-        parts = [f"{by_id[k]['label']} is \"{_option_for(by_id[k], v)}\"" for k, v in spec["required_when"].items()]
+    """The requirement the form and the template state. A condition on a choice the form no longer offers still holds
+    for requests filed earlier, but the form does not state it."""
+    by_id = {f["id"]: f for f in fields(schema)}
+    shown = {k: v for k, v in (spec.get("required_when") or {}).items() if v in option_values(by_id[k])}
+    if shown:
+        parts = [f"{by_id[k]['label']} is \"{_option_for(by_id[k], v)}\"" for k, v in shown.items()]
         return "Required when " + " and ".join(parts) + "."
     return "Required." if spec.get("required") else "Optional."
 
@@ -109,6 +147,8 @@ def build_form(schema: dict) -> dict[str, Any]:
         if group.get("title"):
             body.append({"type": "markdown", "attributes": {"value": f"## {group['title']}"}})
         for spec in group["fields"]:
+            if spec.get("legacy_of"):
+                continue
             if spec["type"] == "checkboxes":
                 minimum = f"Required: tick at least {spec['min_checked']}. " if spec.get("min_checked") else ""
                 description = minimum + spec["description"]
@@ -154,7 +194,7 @@ def render_template(schema: dict) -> str:
         "Check before submitting: python3 scripts/quant_cli.py intake check --body-file <file>",
         "-->",
     ]
-    for spec in fields(schema):
+    for spec in form_fields(schema):
         requirement = _requirement(spec, schema)
         if requirement == "Optional.":
             requirement = "Optional; delete the whole section if it has no content."
@@ -211,14 +251,23 @@ def check(body: str, schema: dict) -> tuple[dict[str, Any], list[str]]:
     markers = {m.casefold() for m in schema["checker"]["empty_markers"]}
     found, repeated = sections(body)
     flat = fields(schema)
+    by_id = {f["id"]: f for f in flat}
+    older = {f["legacy_of"]: f for f in flat if f.get("legacy_of")}
     values: dict[str, Any] = {}
     problems = [f"### {label} appears more than once; keep one" for label in repeated]
     for spec in flat:
         label, expect = spec["label"], spec.get("expect") or spec["description"]
         empty: Any = [] if spec["type"] == "checkboxes" else None
+        required = bool(spec.get("required"))
+        newer = by_id.get(spec.get("legacy_of"))
+        if newer:
+            # A request filed before the newer field meets the newer field's requirement with this section.
+            required = bool(newer.get("required")) and newer["label"] not in found and label in found
+        elif spec["id"] in older and older[spec["id"]]["label"] in found:
+            required = False
         if label not in found:
             values[spec["id"]] = empty
-            if spec.get("required"):
+            if required:
                 problems.append(f"{label}: the section is missing; keep the heading \"### {label}\"")
             continue
         text = _COMMENT_RE.sub("", found[label]).strip()
@@ -238,12 +287,13 @@ def check(body: str, schema: dict) -> tuple[dict[str, Any], list[str]]:
             continue
         values[spec["id"]] = empty
         if not text:
-            if spec.get("required"):
+            if required:
                 problems.append(f"{label}: required. {expect}")
             continue
         if spec["type"] == "dropdown":
-            if text in spec["options"]:
-                values[spec["id"]] = option_values(spec)[spec["options"].index(text)]
+            choices = dict(_choices(spec))
+            if text in choices:
+                values[spec["id"]] = choices[text]
             else:
                 problems.append(f"{label}: {text!r} is not one of: {'; '.join(spec['options'])}")
             continue
@@ -255,7 +305,10 @@ def check(body: str, schema: dict) -> tuple[dict[str, Any], list[str]]:
             problems.append(f"{label}: write at least {spec['min_length']} characters. {expect}")
         else:
             values[spec["id"]] = text
-    by_id = {f["id"]: f for f in flat}
+    for spec in older.values():
+        newer = by_id[spec["legacy_of"]]
+        if spec["label"] in found and newer["label"] in found:
+            problems.append(f"### {newer['label']} replaced ### {spec['label']}; keep only ### {newer['label']}")
     for spec in flat:
         for other, value in (spec.get("required_when") or {}).items():
             if values.get(other) == value and not values.get(spec["id"]):
@@ -277,11 +330,14 @@ def flagged(values: dict[str, Any], schema: dict) -> list[str]:
 def request(values: dict[str, Any], database: dbmod.Database) -> dict[str, Any]:
     """The checked values the commands use. ``image``, ``work_dir``, ``port``, ``by`` and ``note`` are not request
     fields: a run started from a comment sets them from intake/launch.yml, and ``issue``, ``plan_id`` and ``plan_hash``
-    from the issue and the plan record its start comment names."""
+    from the issue and the plan record its start comment names. ``objective`` is the one the plan is made with: a request
+    filed before the Deployment goal field keeps its Objective, and a goal plans with its GOAL_OBJECTIVES entry."""
     device = database.require("device", values["device"])
+    objective = values.get("objective") or GOAL_OBJECTIVES[values["goal"]]
     return {
         "model": values["model"], "revision": values.get("revision"), "device": device["id"], "arch": device["arch"],
-        "tp": int(values["tp"]) if values.get("tp") else None, "objective": values["objective"], "action": values["action"],
+        "tp": int(values["tp"]) if values.get("tp") else None, "goal": values.get("goal"), "objective": objective,
+        "action": values["action"],
         "pipeline": values.get("pipeline"), "preferences": values.get("preferences"), "acceptance": values.get("acceptance"),
         "validation": values.get("validation") or [], "reference": values.get("reference"), "machine": values.get("machine"),
         "gpus": values.get("gpus"), "paths": values.get("paths"), "images": values.get("images"),

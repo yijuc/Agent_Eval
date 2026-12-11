@@ -79,8 +79,8 @@ def load_settings(schema: dict, root: Path = REPO_ROOT) -> dict:
     if not isinstance(data.get("approver"), str) or not LOGIN_RE.fullmatch(data["approver"]):
         problems.append("approver must be one name of letters, digits and hyphens")
     whitelist = data.get("whitelist") if isinstance(data.get("whitelist"), dict) else {}
-    for key, field in (("devices", "device"), ("pipelines", "pipeline"), ("objectives", "objective"), ("actions", "action"),
-                       ("validation", "validation"), ("allowed_ops", "allowed_ops")):
+    for key, field in (("devices", "device"), ("pipelines", "pipeline"), ("goals", "goal"), ("objectives", "objective"),
+                       ("actions", "action"), ("validation", "validation"), ("allowed_ops", "allowed_ops")):
         allowed = intake.option_values(specs[field])
         got = whitelist.get(key)
         if not isinstance(got, list) or not all(v in allowed for v in got):
@@ -253,7 +253,8 @@ def scope(body: str, values: dict, settings: dict, schema: dict) -> list[str]:
     out = layout_reasons(body, schema)
     if values.get("model") not in wl["models"]:
         out.append(f"{label('model')}: not on the whitelist ({'; '.join(wl['models'])})")
-    for fid, key in (("device", "devices"), ("objective", "objectives"), ("action", "actions"), ("pipeline", "pipelines")):
+    goal = ("objective", "objectives") if values.get("objective") else ("goal", "goals")
+    for fid, key in (("device", "devices"), goal, ("action", "actions"), ("pipeline", "pipelines")):
         if values.get(fid) not in wl[key]:
             out.append(f"{label(fid)}: {'empty' if not values.get(fid) else 'not on the whitelist'}; choose {options(fid, wl[key])}")
     if values.get("machine") not in wl["machines"]:
