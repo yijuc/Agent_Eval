@@ -323,8 +323,8 @@ Target machine, the comment has one more reason, because an approval in that run
 cannot run the request there:
 
 ```text
-- Target machine: this run is on hjbog2, so even an approval here runs nothing; only a run on
-  hjbog1 can
+- Target machine: this run is on hjbog2, found from its host name, so even an approval here runs
+  nothing; only a run on hjbog1 can
 ```
 
 **Not started** (exit code 1), when no start comment counts, the latest one was answered already,
@@ -334,15 +334,14 @@ rebuilt, or the request fits but the run is not on its Target machine. One line,
 ```text
 Not started: a start comment counts only from an owner listed in intake/owners.yml, and only if
 nobody else edited it. See docs/launching-agent.md.
-Not started: this run is on hjbog1; a run starts only on the machine the request names, hjbog2.
-See docs/launching-agent.md.
+Not started: this run is on hjbog1, found from its host name; a run starts only on the machine
+the request names, hjbog2. See docs/launching-agent.md.
 ```
 
 A "Not started" comment has no hidden marker, so the start comment stays unanswered; an owner
-comments the start keyword again for another run. A comment names a machine only when
-`intake/launch.yml` lists it: for an unlisted `AQ_MACHINE`, such as a host name, it says "this run
-is on a machine that intake/launch.yml does not list", and with none it says the run does not know
-its machine.
+comments the start keyword again for another run. A comment names a machine only by an alias that
+`intake/launch.yml` lists, and a host only by its host id, never by its name
+([How the check knows the machine](#how-the-check-knows-the-machine)).
 
 ## What a run that starts does
 
@@ -357,11 +356,28 @@ plan records none, which is the case when the request gives neither a TP nor GPU
 eval asks the first 200 GSM8K test questions (gsm8k-200). `generate` fixes that count in the job's
 `env.sh`, so neither the request nor a comment changes it.
 
-A run starts only on the request's Target machine. The check reads the machine it runs on from
-`AQ_MACHINE`, which step 1 of the instructions takes from the untracked file `.aq-machine` in
-`/mnt/md0/yijuchen/Agent_Quant` (one line, the SSH alias) or else from the worker's environment, and
-passes to `launch check`. Without it, or on another machine, a request that fits gets "Not started",
-and the agent runs nothing on a GPU there, not even after an approval.
+A run starts only on the request's Target machine, which the check finds from the host name. On
+another machine, or on one whose host name `intake/launch.yml` does not list, a request that fits
+gets "Not started", and the agent runs nothing on a GPU there, not even after an approval.
+
+### How the check knows the machine
+
+`launch check` reads this host's names (`hostname`, the FQDN and `hostname -f`, each with its first
+label) and looks for their host ids under `machines.<alias>.host_ids` in `intake/launch.yml`. A host
+id is the first 16 hex digits of the sha256 of the lowercased name. The file lists the ids of each
+machine's FQDN and short name, not the names, because the repository holds no host names
+([AGENTS.md](../AGENTS.md), hard rule 2). The one machine whose ids match is the run's machine. A
+host that no machine lists gets "Not started" with its host ids.
+
+`AQ_MACHINE`, which step 1 of the instructions reads from the checkout's untracked `.aq-machine` (or
+else takes from the worker's environment), is only a cross-check. When it names another machine
+than the host name does, nothing starts, and the answer says to fix or delete `.aq-machine`; empty
+or `-` skips the check. The file may stay on a machine that has its own checkout, but delete it if
+`/mnt/md0/yijuchen` is shared between machines: they would all read the same file.
+
+To add a machine, or when a run answers that its host name is not listed, run
+`python3 scripts/quant_cli.py launch host-id` on that machine. It prints the host ids and which
+machine lists them; add them under that machine's `host_ids` in a reviewed commit to `main`.
 
 The agent runs the commands only on a machine that can run the job: the run's checkout is
 `/mnt/md0/yijuchen/Agent_Quant`, because the jobs' containers see `/mnt/md0` and `/dev/shm` only,
@@ -420,15 +436,15 @@ The Automation belongs to yijuchen's Cursor account. Where it runs decides what 
   - Python 3.10 or later with PyYAML at `/mnt/md0/yijuchen/Agent_Quant/.venv/bin/python3`, or as
     `python3` on the worker's PATH. The CLI does not import under Python 3.9 or earlier, so there
     `launch check` and `launch reply` post nothing;
-  - the machine's SSH alias in `/mnt/md0/yijuchen/Agent_Quant/.aq-machine`, or exported as
-    `AQ_MACHINE` in the worker's shell. It must be the alias that `intake/launch.yml` and the form
-    use (`hjbog1`, `hjbog2`), never a host name;
+  - the machine's host ids under its `host_ids` in `intake/launch.yml`, which `launch host-id`
+    prints. `.aq-machine` with the SSH alias, or `AQ_MACHINE` in the worker's shell, is an optional
+    cross-check; delete `.aq-machine` if `/mnt/md0/yijuchen` is shared with another machine;
   - Docker, a ROCm GPU, a `python3.X` of 3.7 or later for `min` and `check` (the machines have
     `python3.11`), and the images that `intake/launch.yml` lists for the machine.
 
   `.venv` and `.aq-machine` are untracked (`.gitignore`), so each machine keeps its own. Without
   network access or pip, make the interpreter from the host's `python3.11` and the PyYAML package
-  of its `python3`, check it, and name the machine; on hjbog2:
+  of its `python3`, check it, and check that `launch host-id` finds the machine; on hjbog2:
 
   ```bash
   python3.11 -m venv --without-pip /mnt/md0/yijuchen/aq-py
@@ -436,8 +452,10 @@ The Automation belongs to yijuchen's Cursor account. Where it runs decides what 
     /mnt/md0/yijuchen/aq-py/lib/python3.11/site-packages/
   ln -sfn /mnt/md0/yijuchen/aq-py /mnt/md0/yijuchen/Agent_Quant/.venv
   /mnt/md0/yijuchen/Agent_Quant/.venv/bin/python3 -c "import sys, yaml; assert sys.version_info >= (3, 10), sys.version; print(sys.version.split()[0], yaml.__version__)"
-  echo hjbog2 > /mnt/md0/yijuchen/Agent_Quant/.aq-machine
+  cd /mnt/md0/yijuchen/Agent_Quant && .venv/bin/python3 scripts/quant_cli.py launch host-id
   ```
+
+  The last line must say `intake/launch.yml finds this machine as hjbog2`.
 
   The copied PyYAML loads without its C extension, which the CLI does not use.
 
@@ -507,10 +525,12 @@ answers on the issue.
 - The run started but posted nothing: read its conversation. An interpreter older than 3.10, no
   PyYAML, no `gh` login, or a `git fetch` that fails or asks for a password stops the run before
   the launch check can post.
-- "Not started: this run is on hjbog1; a run starts only on the machine the request names, hjbog2":
-  the run reached another machine's worker; comment again. "... does not know which machine it is
-  on" or "... a machine that intake/launch.yml does not list": write the machine's alias to
-  `.aq-machine` as above, then comment again.
+- "Not started: this run is on hjbog1, found from its host name; a run starts only on the machine
+  the request names, hjbog2": the run reached another machine's worker; comment again. "... this
+  run's host name is not listed under any machine's host_ids": add the host ids it gives to that
+  machine's `host_ids`. "... .aq-machine (or AQ_MACHINE) says hjbog2, but the host name says
+  hjbog1": the file is shared or copied from another machine; fix or delete it, then comment again
+  ([How the check knows the machine](#how-the-check-knows-the-machine)).
 
 ## Trying the check without starting anything
 
@@ -518,12 +538,13 @@ On any machine with a `gh` login that can read the repository, the check without
 real issue, prints its decision and the comment it would post, and posts nothing:
 
 ```bash
-AQ_MACHINE=<alias> python3 scripts/quant_cli.py launch check --repo yijuc/Agent_Quant --issue <N>
+python3 scripts/quant_cli.py launch check --repo yijuc/Agent_Quant --issue <N>
 ```
 
-`AQ_MACHINE` plays a run on that machine; without it, a request that fits gets "Not started" because
-the check does not know where it runs. Without GitHub, pass the issue's record as a file. `--facts` takes the issue node of the GraphQL
-query in `scripts/quantlib/launch.py`, or this shape:
+The check finds the machine from the host name, so a request that fits shows "Start" only on its
+Target machine and gets "Not started" elsewhere; `AQ_MACHINE` cannot play another machine. Without
+GitHub, pass the issue's record as a file. `--facts` takes the issue node of the GraphQL query in
+`scripts/quantlib/launch.py`, or this shape:
 
 ```json
 {"number": 7, "state": "open", "created_at": "2026-12-10T01:00:00Z", "edited_at": "",
@@ -558,9 +579,10 @@ does not.
   newer than the last body edit anyway.
 - An edit of the issue during a run does not change the run, and does not stop it; yijuchen stops a
   run in its conversation.
-- The check knows which machine the run is on only from `AQ_MACHINE`, which comes from the
-  checkout's `.aq-machine` file or the worker's environment. A wrong alias there starts a run with
-  the settings of the request's machine on the wrong one. The steps there still refuse busy GPUs,
-  GPUs outside the settings, a port in use and a missing image.
+- The check knows which machine the run is on from its host name and the host ids in
+  `intake/launch.yml`. A wrong id there, or a host that reports another machine's name, starts a
+  run with the settings of the request's machine on the wrong one. The steps there still refuse busy
+  GPUs, GPUs outside the settings, a port in use and a missing image. A host id hides the name from
+  a reader, but anyone who guesses a name can check it against the id.
 - The GPUs of hjbog1 are shared. The steps refuse busy GPUs and ports, but they cannot keep another
   project from taking a GPU between two steps.
