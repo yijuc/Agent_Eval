@@ -68,6 +68,26 @@ aq_pick_gpus() {
 
 aq_need_absent() { [ ! -e "$1" ] || aq_die "$1 exists; refusing to overwrite"; }
 
+# The host interpreter for the job's own Python scripts, which need Python 3.7 or later: AQ_PYTHON
+# when set, else python3 when it is new enough, else the newest python3.X on PATH. The GPU machines'
+# python3 is 3.6, and the worker's PATH does not have to hold a newer one. Assign the result on a
+# line of its own, like aq_pick_gpus.
+aq_python() {
+  local py check='import sys; sys.exit(sys.version_info < (3, 7))'
+  if [ -n "${AQ_PYTHON:-}" ]; then
+    "$AQ_PYTHON" -c "$check" 2>/dev/null || aq_die "AQ_PYTHON=$AQ_PYTHON is not Python 3.7 or later"
+    echo "$AQ_PYTHON"
+    return 0
+  fi
+  for py in python3 python3.13 python3.12 python3.11 python3.10 python3.9 python3.8 python3.7; do
+    if command -v "$py" >/dev/null 2>&1 && "$py" -c "$check" 2>/dev/null; then
+      echo "$py"
+      return 0
+    fi
+  done
+  aq_die "no python3 of version 3.7 or later on this host; set AQ_PYTHON to one"
+}
+
 # aq_work_dir DIR...: print the first DIR that can be created, entered and written (a probe file is
 # created, renamed and removed). Empty arguments are skipped. Returns 1 when none works.
 aq_work_dir() {

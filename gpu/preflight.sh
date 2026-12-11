@@ -13,6 +13,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 for tool in docker rocm-smi python3 df; do
   command -v "$tool" >/dev/null || aq_die "$tool is not installed"
 done
+py="$(aq_python)"
 [ -n "${IMAGE:-}" ] || aq_die "set IMAGE"
 docker image inspect "$IMAGE" >/dev/null 2>&1 || aq_die "image $IMAGE is not on this host (docker pull it first)"
 [ -n "${MOUNT:-}" ] || aq_die "set MOUNT to the host directory the container sees"
@@ -54,6 +55,7 @@ esac
 echo "preflight ok"
 echo "  image      : $IMAGE${versions:+ ($versions)}"
 echo "  gpus       : $gpus"
+echo "  python     : $py (min and check)"
 echo "  model      : ${MODEL_PATH:-}"
 echo "  output     : $OUTPUT_PATH (${free_gb} GB free, need $(( ${NEED_BYTES:-0} / 1000000000 )) GB)"
 [ -z "$work" ] || echo "  work dir   : $work"
