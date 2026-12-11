@@ -38,7 +38,6 @@ SHOWN = {"model": "<model name>", "device": "<device>", "pipeline": "<pipeline>"
 FREE_TEXT = ("revision", "preferences", "acceptance", "paths", "images", "notes")
 # Every job container mounts MOUNT and shares the host's /dev/shm (docker run --ipc=host).
 SEEN_DIRS = (intake.MOUNT + "/", "/dev/shm/")
-ALIAS = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 MACHINE_KEYS = ("gpus", "quant_images", "eval_images", "source_dirs", "output_dirs", "source", "output", "work_dir", "port")
 PLAIN_PATH_RE = re.compile(r"(/[A-Za-z0-9._-]+)+")
 MAX_COMMENT = 60000
@@ -514,11 +513,31 @@ def plan_reason(start: dict, facts: dict) -> tuple[dict | None, str | None]:
     return record, None
 
 
-def elsewhere(target: Any, here: str) -> str:
-    """Why a request that fits starts nothing on this machine; ``here`` is printed only when it is an SSH alias."""
-    where = f"this run is on {here}" if ALIAS.fullmatch(here or "") else \
-        "this run's machine does not say which it is (the checkout's .aq-machine file or AQ_MACHINE)"
-    return f"{where}, not on {target}, the request's Target machine; a run starts only on the machine the request names"
+def _here(here: str, settings: dict) -> str:
+    """Where this run is, for a comment. Only a machine that intake/launch.yml lists is named: AQ_MACHINE can hold a host
+    name, which a comment must never show."""
+    if here in settings["machines"]:
+        return f"this run is on {here}"
+    if here and here != "-":
+        return "this run is on a machine that intake/launch.yml does not list"
+    return "this run does not know which machine it is on (neither the checkout's .aq-machine file nor AQ_MACHINE names one)"
+
+
+def elsewhere(target: Any, here: str, settings: dict) -> str:
+    """Why a request that fits starts nothing on machine ``here`` (AQ_MACHINE). The request fits, so its Target machine
+    ``target`` is on the whitelist."""
+    return f"{_here(here, settings)}; a run starts only on the machine the request names, {target}"
+
+
+def _elsewhere_reason(values: dict, here: str | None, settings: dict, schema: dict) -> list[str]:
+    """The extra reason of a request that waits while this run is not on its Target machine: an approval in this run's
+    conversation cannot run it. The Target machine is issue text, so it is named only when intake/launch.yml lists it."""
+    target = values.get("machine")
+    if here is None or here == target:
+        return []
+    there = target if target in settings["machines"] else "the request's Target machine"
+    return [f"{_labels(schema)[0]('machine')}: {_here(here, settings)}, so even an approval here runs nothing; only a run on "
+            f"{there} can"]
 
 
 def decide(facts: dict, owners: list[str], settings: dict, schema: dict, database: dbmod.Database,
@@ -531,7 +550,11 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
     ``{"hash", "current_hash", "plan", "tp"}``: the hash with the database of the record's commit, the hash with the
     database of this checkout, the plan to run, and the TP its report shows (optional). Either hash differing from the
     record means the plan changed, and nothing starts. ``verify`` raises QuantError with a fixed sentence when it cannot
-    rebuild the plan. What the request leaves to the plan, its pipeline and TP, must then fit too (``plan_scope``)."""
+    rebuild the plan. What the request leaves to the plan, its pipeline and TP, must then fit too (``plan_scope``).
+
+    ``here`` is the SSH alias of the machine this run is on (AQ_MACHINE), and None when the caller does not check it. A
+    request that fits starts only when ``here`` is its Target machine; on another machine nothing starts, and a request
+    that waits gets one more reason, since an approval there cannot run it."""
     def result(outcome: str, reasons: list[str], start: dict | None = None, req: dict | None = None, plan: dict | None = None) -> dict:
         return {"outcome": outcome, "reasons": reasons, "comment": start, "request": req, "plan": plan}
 
@@ -564,7 +587,7 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
     if why:
         reasons.append(why)
     if reasons:
-        return result("wait", reasons, start, req)
+        return result("wait", reasons + _elsewhere_reason(values, here, settings, schema), start, req)
     if verify is None:
         raise QuantError("the launch check needs a way to rebuild the plan it starts")
     try:
@@ -585,9 +608,9 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
                                "layer type or the Pipeline field, then start the new plan"], start, req)
     late = plan_scope(values, settings, schema, pipeline, rebuilt.get("tp"))
     if late:
-        return result("wait", late, start, req)
+        return result("wait", late + _elsewhere_reason(values, here, settings, schema), start, req)
     if here is not None and here != req.get("machine"):
-        return result("none", [elsewhere(req.get("machine"), here)], start, req)
+        return result("none", [elsewhere(req.get("machine"), here, settings)], start, req)
     out = run_request(req, settings, facts["number"], start, pipeline, rebuilt.get("tp"))
     out.update(action="quantize", revision=record["revision"], plan_id=record["id"], plan_hash=record["hash"])
     return result("start", [], start, out, rebuilt["plan"])
