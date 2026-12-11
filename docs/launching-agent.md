@@ -93,7 +93,11 @@ that `/quant-plan` accepts ends with the line to comment. The others say "not ac
 no record of the layer's op with that scheme on the target architecture, `unsupported` means a record says no kernel runs
 it. Their sizes and speeds show what the scheme would give if a kernel ran it. A `missing` scheme becomes a choice once a
 database proposal adds its kernel record, with its source
-([quant-db-maintenance](../.claude/skills/quant-db-maintenance/SKILL.md)). `keep` shows the kernel of the source format;
+([quant-db-maintenance](../.claude/skills/quant-db-maintenance/SKILL.md)). A row that says "not accepted: sglang cannot
+load mixed fp8 block and per-channel" would leave block-scaled FP8 layers next to per-channel FP8 ones, which sglang
+cannot load ([design.md](design.md#how-a-plan-is-made)): for Qwen3-0.6B-FP8 on gfx942, `attention=keep` alone keeps
+attention in `fp8_block128` while the dense MLP becomes `fp8_ptpc`. The row under it names both layer types and changes
+them together, in one comment that `/quant-plan` accepts. `keep` shows the kernel of the source format;
 `unknown` there means no record of that format, as for a BF16 layer, which runs on the default GEMM. An owner picks a row
 by commenting on the issue with nothing but one line:
 
@@ -120,9 +124,11 @@ without changing any edit.
 
 Edits are applied with `set_scheme(allowed_only=True)`, the code behind `plan set --allowed-only`: it leaves the layers the
 rules fix to `keep` (router, lm_head, small GEMMs and non-GEMM tensors) alone and refuses a scheme without a kernel record on
-the target architecture. `launch check` also checks the edits in effect for the plan it starts, those posted before that
-plan's comment, against `whitelist.plan_edits` in `intake/launch.yml`: an edit of a layer or to a scheme that is not listed
-makes the run wait for the approver, with a fixed sentence naming the layer and scheme.
+the target architecture. Whether edits mix block-scaled and per-channel FP8 is judged on all of them together: the edits
+that would make the mix are reported as not applied, with that reason, and the others stay applied. `launch check` also
+checks the edits in effect for the plan it starts, those posted before that plan's comment, against `whitelist.plan_edits`
+in `intake/launch.yml`: an edit of a layer or to a scheme that is not listed makes the run wait for the approver, with a
+fixed sentence naming the layer and scheme.
 
 ## Reading the plan report
 
