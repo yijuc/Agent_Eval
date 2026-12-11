@@ -69,8 +69,7 @@ database result with a published checkpoint, which `recommend` would download (p
 when the request ticks Download under Allowed operations. Without Download it takes the pipeline that makes that
 checkpoint instead, `ptpc_convert` for `dsv41-flash-1017-fp4ptpc-mi308x`, and the download stays in the plan YAML as the
 alternative. A pipeline the request names always wins, so a request that names `ptpc_convert` never downloads the
-checkpoint. The goal itself is not part of the
-plan, so it does not change the hash. The model is
+checkpoint. The goal itself is not part of the plan, so it does not change the hash. The model is
 analyzed from the files of its Hub repository only, never with a local transformers install, so the
 workflow and the run get the same plan, wherever the run is.
 
@@ -191,9 +190,15 @@ plan whose pipeline is not the one the request names does not start either. What
 checked once the plan rebuilds: with the Pipeline field empty, the plan's pipeline must be on the whitelist, and with no
 TP and no GPUs given, the plan's TP must not need more GPUs than the machine allows; otherwise the run waits. A plan that
 keeps every layer in its source format (`none`) has nothing to quantize; it waits with a reason that says so and how to
-change the plan. A plan that downloads a published checkpoint (`existing`) is not held back, and its quantize step
-downloads the checkpoint to the output path, but a request's plan takes the pipeline that makes the checkpoint instead, as
-described above.
+change the plan. A plan that downloads a published checkpoint (`existing`) starts only when the request ticks Download,
+whichever plan of the issue it is and however it is started; otherwise it waits: "Allowed operations: plan 5-1 downloads
+the published checkpoint ginsongsong/DeepSeek-V4.1-Flash-1017-FP4PTPC, but Download the source model to the target
+machine is not ticked; tick it, or comment /quant-plan refresh for a plan that converts the source (ptpc_convert), then
+start again". The intake-check comment's launch preview gives the same reason. When it starts, its quantize step
+downloads the checkpoint to the output path, a step that needs Download, and the run neither downloads nor reads the
+source model. A plan rebuilds as the request's Download box makes it, or as the other state of the box makes it when only
+that one gives the recorded hash, so a plan made before the box was changed keeps its hash and the rule above decides
+whether it starts.
 
 When the plan rebuilds, the check writes it to `run/plans/<model>-<device>-issue<N>.yml`, and the run uses that file: it
 does not run `recommend`, `plan set` or `plan set-pipeline` again, and its second step `plan hash <plan> --expect <hash>`
@@ -247,7 +252,7 @@ request's Target machine, with its settings under `machines` in that file:
 | Validation | GSM8K ticked or not; nothing else ticked |
 | What to do | Recommend a plan and wait for review, the only choice of the form (or "... wait for my review", its wording before); the start comment runs the plan it names |
 | Deployment goal | Any of the four. A request filed before the field has an Objective instead, which may be any of the three |
-| Allowed operations | Run ticked, since the run quantizes and every job step needs it; Download ticked or not; Upload and the pull request not ticked |
+| Allowed operations | Run ticked, since the run quantizes and every job step needs it; Download ticked or not, but ticked for a plan that downloads a published checkpoint (`existing`); Upload and the pull request not ticked |
 | HuggingFace repo (only if Upload is checked) | Empty. Filled while Upload is not ticked, it is a reason to wait. With Upload ticked, which waits anyway, anything but `ginsongsong/DeepSeek-V4.1-Flash-FP4PTPC` (`whitelist.upload_repos`, matched exactly) is another reason. An upload still needs yijuchen's confirmation in the conversation of the run |
 | Tensor parallel size | Empty, or the number of GPUs listed; with none listed, at most the number the machine allows. Empty with no GPUs listed, the run uses the TP of the plan report, which must not need more GPUs than the machine allows |
 | Model source path, Model output path | Empty for the machine's default, or a path under one of its `source_dirs` or `output_dirs`, of letters, digits, `.`, `_`, `-` and `/` with no `.` or `..` part |

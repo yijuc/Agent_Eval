@@ -466,16 +466,30 @@ def scope(body: str, values: dict, settings: dict, schema: dict, issue: int | No
 
 
 def plan_scope(values: dict, settings: dict, schema: dict, pipeline: str | None, tp: int | None,
-               plan_id: str | None = None) -> list[str]:
+               plan_id: str | None = None, plan_pipeline: dict | None = None) -> list[str]:
     """Why the run of a plan with ``pipeline`` and TP ``tp`` does not fit the whitelist, for what the request leaves to the
     plan: with the Pipeline field empty, the plan's pipeline and the Quantization image it needs, and with Tensor parallel
     size and the GPU field empty, how many GPUs the TP needs. ``pipeline`` is None when there is no plan, and ``tp`` when
-    the plan's TP is not known. ``plan_id`` names the plan in the reasons."""
+    the plan's TP is not known. ``plan_id`` names the plan in the reasons.
+
+    A plan that downloads a published checkpoint (``existing``) runs only when the request ticks Download, whichever plan
+    it is and however it is started; ``plan_pipeline``, the plan's pipeline entry, names the checkpoint and the pipeline
+    that would make it instead."""
     wl = settings["whitelist"]
     label, options = _labels(schema)
     machine = machine_settings(values, settings)
     plan = f"plan {plan_id}" if plan_id else "the plan"
     out = []
+    if pipeline == "existing" and planreport.DOWNLOAD not in (values.get("allowed_ops") or []):
+        entry = plan_pipeline or {}
+        repo = (entry.get("checkpoint") or {}).get("hf_id")
+        what = f"the published checkpoint {repo}" if isinstance(repo, str) and intake.HF_ID_RE.fullmatch(repo) \
+            else "a published checkpoint"
+        reproduce = (entry.get("reproduce") or {}).get("kind")
+        instead = f"converts the source ({reproduce})" if reproduce in wl["pipelines"] else "quantizes the source"
+        out.append(f"{label('allowed_ops')}: {plan} downloads {what}, but "
+                   f"{options('allowed_ops', [planreport.DOWNLOAD])} is not ticked; tick it, or comment "
+                   f"{planreport.REFRESH_COMMAND} for a plan that {instead}, then start again")
     if not values.get("pipeline"):
         if pipeline == "none":
             out.append(f"{label('pipeline')}: {plan} keeps every layer in its source format, so there is nothing to quantize; "
@@ -499,17 +513,6 @@ def plan_scope(values: dict, settings: dict, schema: dict, pipeline: str | None,
         out.append(f"{label('tp')}: empty, and the plan's TP {int(tp)} needs more GPUs than {values['machine']} lets a run use "
                    f"({_gpu_list(machine)}); give a smaller size, or edit the plan")
     return out
-
-
-def force_reasons(values: dict, schema: dict, pipeline: str | None, plan_id: str | None = None) -> list[str]:
-    """What a force start that skips whitelist items needs besides the items it does not skip: it runs only the operations
-    the request ticks, so a plan that downloads a published checkpoint (``existing``) needs Download ticked."""
-    label, options = _labels(schema)
-    if pipeline == "existing" and "download" not in (values.get("allowed_ops") or []):
-        return [f"{label('allowed_ops')}: {f'plan {plan_id}' if plan_id else 'the plan'} downloads a published checkpoint "
-                f"(existing) in its quantize step, and {options('allowed_ops', ['download'])} is not ticked; a force start "
-                "runs only the ticked operations"]
-    return []
 
 
 def _parent_exists(path: str) -> bool:
@@ -764,8 +767,9 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
 
     A force start comment (``/run-quant-force plan 7-2``) counts under the same rules and starts the plan it names the same
     way, except that the reasons of the whitelist's soft items (``Soft``) do not hold it: they are the decision's
-    ``skipped``. A force start that skips one also needs ``force_reasons`` to be empty, and when the check runs on the
-    machine, a Model output path outside the machine's output_dirs must be in a directory that exists."""
+    ``skipped``. The reason that a plan downloads a published checkpoint without Download ticked (``plan_scope``) is no
+    soft item, so it holds a force start too. When the check runs on the machine, a force start that skips one also needs
+    a Model output path outside the machine's output_dirs to be in a directory that exists."""
     def result(outcome: str, reasons: list[str], start: dict | None = None, req: dict | None = None, plan: dict | None = None,
                skipped: list[str] | None = None) -> dict:
         return {"outcome": outcome, "reasons": reasons, "comment": start, "request": req, "plan": plan,
@@ -835,9 +839,7 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
     if req.get("pipeline") and pipeline != req["pipeline"]:
         return result("none", [f"plan {record['id']} cannot use the pipeline the request names ({req['pipeline']}); change a "
                                "layer type or the Pipeline field, then start the new plan"], start, req)
-    late = soft(plan_scope(values, settings, schema, pipeline, rebuilt.get("tp"), record["id"]))
-    if skipped:
-        late += force_reasons(values, schema, pipeline, record["id"])
+    late = soft(plan_scope(values, settings, schema, pipeline, rebuilt.get("tp"), record["id"], rebuilt["plan"].get("pipeline")))
     if late:
         return result("wait", late + _elsewhere_reason(values, here, settings, schema), start, req)
     if here is not None and _here(here, settings)[0] != req.get("machine"):
@@ -982,7 +984,8 @@ def preview(reasons: list[str], settings: dict, lang: str = "en", plan_id: str |
             held: list[str] | None = None) -> list[str]:
     """The intake-check comment's lines on whether a start comment would run the request as it stands. With the id of the
     plan the comment reports, a request held only by soft items gets the force start comment to copy, and any other
-    request that does not fit a line saying that a force start would wait too, with ``held`` (``force_reasons``)."""
+    request that does not fit a line saying that a force start would wait too, followed by ``held``, reasons that would
+    hold only a force start."""
     fits, waits, force, no_force = PREVIEW_TEXT[lang]
     if not reasons:
         return [fits.format(path=intake.LAUNCH_PATH)]

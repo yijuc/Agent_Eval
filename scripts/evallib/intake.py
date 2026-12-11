@@ -447,7 +447,10 @@ def commands(req: dict[str, Any]) -> list[dict[str, Any]]:
         return steps
     source = q(req.get("source_path") or f"{MOUNT}/{short}")
     output = q(req.get("output_path") or f"{MOUNT}/{short}-{req['device']}")
-    steps.append({"where": "host", "needs": "download", "command": f"hf download {q(req['model'])}{revision} --local-dir {source}"})
+    # A plan that takes a published checkpoint (existing) downloads it in its quantize step and never reads the source.
+    existing = req.get("pipeline") == "existing"
+    if not existing:
+        steps.append({"where": "host", "needs": "download", "command": f"hf download {q(req['model'])}{revision} --local-dir {source}"})
     job = f"run/{name}-{req['device']}{_issue_suffix(req)}"
     # The image fields of a request are the agent's to weigh; only a run started from a comment, which sets ``image``,
     # takes the images as they are.
@@ -462,8 +465,8 @@ def commands(req: dict[str, Any]) -> list[dict[str, Any]]:
     # The job's TP falls back to 8 when the plan has none; the run's TP is the one its plan report shows.
     tp = f"TP={int(req['plan_tp'])} " if req.get("plan_tp") else ""
     port = f"PORT={int(req['port'])} " if req.get("port") else ""
-    steps += [{"where": "host", "needs": "run", "command": f"{gpus}{tp + port if step == 'eval' else ''}./run.sh {step}"}
-              for step in host]
+    steps += [{"where": "host", "needs": "download" if existing and step == "quantize" else "run",
+               "command": f"{gpus}{tp + port if step == 'eval' else ''}./run.sh {step}"} for step in host]
     steps.append({"where": "local", "needs": None, "command": f"{CLI} record {job}"})
     return steps
 
