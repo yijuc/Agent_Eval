@@ -501,7 +501,9 @@ or `-` skips the check. The file may stay on a machine that has its own checkout
 
 To add a machine, or when a run answers that its host name is not listed, run
 `python3 scripts/quant_cli.py launch host-id` on that machine. It prints the host ids and which
-machine lists them; add them under that machine's `host_ids` in a reviewed commit to `main`.
+machine lists them; add them under that machine's `host_ids` in a reviewed commit to `main`. A new
+machine also needs its `device` and `ssh_user`
+([The machines and the jump host](#the-machines-and-the-jump-host)).
 
 The agent runs the commands only on a machine that can run the job: the run's checkout is
 `/mnt/md0/yijuchen/Agent_Quant`, because the jobs' containers see `/mnt/md0` and `/dev/shm` only,
