@@ -29,8 +29,8 @@ whitelist:
   # Target machine: SSH aliases; each needs an entry with run settings under machines below. node1 to
   # node3 and mi355m1405 are listed there too, but not here, so no start comment runs on them.
   machines: [hjbog1, hjbog2]
-  # Pipeline: the request names one of these, or leaves it empty and the run takes the pipeline
-  # of the plan its start comment names, which must be one of these.
+  # Pipeline: the run takes the pipeline of the plan its start comment names, which must be one of
+  # these. The request does not choose it; the form has no Pipeline field.
   pipelines: [ptpc_convert, quark_file2file, quark_ptq]
   # Deployment goal: any of the four. A request filed before the form had it has an Objective
   # instead, which may be any of the three.
@@ -88,8 +88,8 @@ jump_host:
 #   gpus          Assign GPU indices to use: the request lists some of these, or none, and then every
 #                 step picks idle GPUs (0% use, at most 5% memory) among these. Every step that uses
 #                 a GPU refuses one that is not idle when it starts.
-#   quant_images  Quantization image, per pipeline: the request names one of these or none; empty
-#                 means the first.
+#   quant_images  Quantization image, per pipeline: the request names one of these for the plan's
+#                 pipeline, or none; empty means the first.
 #   eval_images   GSM8K / eval image: the request names one of these or none; empty means the first.
 #   source_dirs, output_dirs
 #                 Model source path, Model output path: a path the request gives must lie under one
@@ -98,7 +98,7 @@ jump_host:
 #   source, output
 #                 The paths a run uses when the request leaves them empty. {model} is the part of the
 #                 model id after the slash; {device}, {pipeline} and {issue} are the request's
-#                 device, the run's pipeline and the issue number.
+#                 device, the plan's pipeline and the issue number.
 #   work_dir      Scratch files and JIT caches of the job.
 #   port          The GSM8K server's port; eval refuses it when something already listens there.
 machines:

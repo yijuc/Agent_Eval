@@ -34,9 +34,15 @@ def fields(schema: dict) -> list[dict]:
     return [f for group in schema["issue_form"]["groups"] for f in group["fields"]]
 
 
+def _on_form(spec: dict) -> bool:
+    """Whether the form and the template show the field: one that newer fields replaced (``legacy_of``) or that is
+    ``retired`` only stays readable in requests filed earlier."""
+    return not spec.get("legacy_of") and not spec.get("retired")
+
+
 def form_fields(schema: dict) -> list[dict]:
     """The fields the form and the template show."""
-    return [f for f in fields(schema) if not f.get("legacy_of")]
+    return [f for f in fields(schema) if _on_form(f)]
 
 
 def _replaces(spec: dict) -> list:
@@ -126,13 +132,15 @@ def schema_problems(schema: dict) -> list[str]:
                 problems.append(f"{where}: legacy_of must name the field or fields that replaced it")
             for newer_id in _replaces(spec):
                 newer = by_id.get(newer_id) if isinstance(newer_id, str) else None
-                if not newer or newer is spec or newer.get("legacy_of"):
+                if not newer or newer is spec or not _on_form(newer):
                     problems.append(f"{where}: legacy_of names {newer_id}, which is not a field of the form")
                 elif newer_id in replaced:
                     problems.append(f"{where}: legacy_of names {newer_id}, which another field names already")
                 replaced.add(newer_id)
-            if spec.get("required") or spec.get("required_when"):
-                problems.append(f"{where}: a field the form no longer shows cannot be required")
+        if "retired" in spec and (spec["retired"] is not True or "legacy_of" in spec):
+            problems.append(f"{where}: retired must be true, on a field that no field replaced (no legacy_of)")
+        if not _on_form(spec) and (spec.get("required") or spec.get("required_when")):
+            problems.append(f"{where}: a field the form no longer shows cannot be required")
         if spec.get("pattern"):
             try:
                 re.compile(spec["pattern"])
@@ -142,7 +150,7 @@ def schema_problems(schema: dict) -> list[str]:
             target = by_id.get(other)
             if not target or target.get("type") != "dropdown":
                 problems.append(f"{where}: required_when names {other}, which is not a dropdown field")
-            elif target.get("legacy_of"):
+            elif not _on_form(target):
                 problems.append(f"{where}: required_when names {other}, which the form no longer shows")
             elif value not in [v for _, v in _choices(target)]:
                 problems.append(f"{where}: required_when value {value!r} is not a value of {other}")
@@ -180,7 +188,7 @@ def build_form(schema: dict) -> dict[str, Any]:
         if group.get("title"):
             body.append({"type": "markdown", "attributes": {"value": f"## {group['title']}"}})
         for spec in group["fields"]:
-            if spec.get("legacy_of"):
+            if not _on_form(spec):
                 continue
             if spec["type"] == "checkboxes":
                 minimum = f"Required: tick at least {spec['min_checked']}. " if spec.get("min_checked") else ""
@@ -330,6 +338,8 @@ def check(body: str, schema: dict) -> tuple[dict[str, Any], list[str]]:
             choices = dict(_choices(spec))
             if text in choices:
                 values[spec["id"]] = choices[text]
+            elif spec.get("retired"):
+                problems.append(f"{label}: {expect}")
             else:
                 problems.append(f"{label}: {text!r} is not one of: {'; '.join(spec['options'])}")
             continue
@@ -349,6 +359,8 @@ def check(body: str, schema: dict) -> tuple[dict[str, Any], list[str]]:
         for before in _labels(spec)[1:]:
             if before in found and spec["label"] in found:
                 problems.append(f"### {spec['label']} replaced ### {before}; keep only ### {spec['label']}")
+        if spec.get("retired"):
+            values[spec["id"]] = [] if spec["type"] == "checkboxes" else None
     for spec in flat:
         for other, value in (spec.get("required_when") or {}).items():
             if values.get(other) == value and not values.get(spec["id"]):
@@ -368,10 +380,11 @@ def flagged(values: dict[str, Any], schema: dict) -> list[str]:
 
 
 def request(values: dict[str, Any], database: dbmod.Database) -> dict[str, Any]:
-    """The checked values the commands use. ``image``, ``gpus_allowed``, ``work_dir``, ``port``, ``by`` and ``note`` are
-    not request fields: a run started from a comment sets them from intake/launch.yml, ``plan_tp`` from its plan, and
-    ``issue``, ``plan_id`` and ``plan_hash`` from the issue and the plan record its start comment names. Such a run also
-    fills empty paths and images with the machine's defaults, and an empty Pipeline with the plan's pipeline.
+    """The checked values the commands use. ``image``, ``gpus_allowed``, ``work_dir`` and ``port`` are not request
+    fields: a run started from a comment sets them from intake/launch.yml, ``pipeline`` and ``plan_tp`` from its plan,
+    and ``issue``, ``plan_id`` and ``plan_hash`` from the issue and the plan record its start comment names. Such a run
+    also fills empty paths and images with the machine's defaults. The plan always chooses the pipeline: the Pipeline
+    section of a request filed while the form had it is ignored.
     ``objective`` is the one the plan is made with: a request filed before the Deployment goal field keeps its
     Objective, and a goal plans with its GOAL_OBJECTIVES entry.
     ``source_path`` and ``output_path`` come from the two path fields, or from the "Source:" and "Output:" lines of a
@@ -384,13 +397,13 @@ def request(values: dict[str, Any], database: dbmod.Database) -> dict[str, Any]:
         "model": values["model"], "revision": values.get("revision"), "device": device["id"], "arch": device["arch"],
         "tp": int(values["tp"]) if values.get("tp") else None, "goal": values.get("goal"), "objective": objective,
         "action": values["action"],
-        "pipeline": values.get("pipeline"), "preferences": values.get("preferences"), "acceptance": values.get("acceptance"),
+        "pipeline": None, "preferences": values.get("preferences"), "acceptance": values.get("acceptance"),
         "validation": values.get("validation") or [], "machine": values.get("machine"), "gpus": values.get("gpus"),
         "source_path": values.get("source_path") or given.get("source"),
         "output_path": values.get("output_path") or given.get("output"), "paths": values.get("paths"),
         "quant_image": values.get("quant_image"), "eval_image": values.get("eval_image"), "images": values.get("images"),
         "allowed": values.get("allowed_ops") or [], "upload_repo": values.get("upload_repo"), "notes": values.get("notes"),
-        "image": None, "gpus_allowed": None, "plan_tp": None, "work_dir": None, "port": None, "by": None, "note": None,
+        "image": None, "gpus_allowed": None, "plan_tp": None, "work_dir": None, "port": None,
         "plan_edits": [], "issue": None, "plan_id": None, "plan_hash": None,
     }
 
@@ -427,8 +440,8 @@ def commands(req: dict[str, Any]) -> list[dict[str, Any]]:
         {"where": "local", "needs": None, "command": f"{CLI} analyze --model {q(req['model'])}{revision} --out {analysis}"},
     ]
     if req.get("plan_hash"):
-        # A run started on a plan record: the launch check rebuilt the plan with its plan edits and pipeline, checked its
-        # hash and wrote it to `plan`.
+        # A run started on a plan record: the launch check rebuilt the plan with its plan edits, checked its hash and
+        # wrote it to `plan`.
         steps.append({"where": "local", "needs": None, "command": f"{CLI} plan hash {plan} --expect {req['plan_hash']}"})
     else:
         steps.insert(0, {"where": "local", "needs": None,
@@ -436,10 +449,6 @@ def commands(req: dict[str, Any]) -> list[dict[str, Any]]:
         steps.append({"where": "local", "needs": None, "command": f"{CLI} recommend --analysis {analysis} --arch {req['arch']} "
                                                                   f"--device {req['device']}{tp} --objective {req['objective']} "
                                                                   f"--hub {hub} --out {plan}"})
-        if req.get("pipeline"):
-            steps.append({"where": "local", "needs": None,
-                          "command": f"{CLI} plan set-pipeline {plan} --kind {req['pipeline']} --by {q(req.get('by') or 'the request')} "
-                                     f"--note {q(req.get('note') or 'the Pipeline field of the request')}"})
     steps.append({"where": "local", "needs": None, "command": f"{CLI} estimate {plan} --analysis {analysis}"})
     if "compat" in req["validation"]:
         steps.append({"where": "local", "needs": None, "command": f"{CLI} compat {plan} --analysis {analysis}"})

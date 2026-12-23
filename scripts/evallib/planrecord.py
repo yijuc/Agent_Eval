@@ -46,7 +46,7 @@ TEXT = {
         "body": "Issue body", "body_note": "first {n} hex digits of the sha256",
         "db": "Database", "db_note": "db/ at commit {sha} of main", "model": "Model", "revision": "revision {sha}",
         "edits": "Plan edits applied", "none": "none", "edit": "{layer}={scheme} (comment {id})",
-        "pipeline": "Pipeline", "pipeline_problem": "{kind} cannot do this plan, so the plan keeps {auto}",
+        "pipeline": "Pipeline",
         "yaml": "Plan YAML", "too_long": "The plan YAML is too long for a comment. It is the artifact of this workflow run: {url}",
         "no_artifact": "The plan YAML is too long for a comment, and this run has no artifact link.",
         "go": "To quantize with this plan, an owner comments only `{start}` on this issue ({doc}).",
@@ -179,7 +179,7 @@ def _fence(text: str, lang: str) -> list[str]:
     return [f"{fence}{lang}", text.rstrip("\n"), fence]
 
 
-def render(record: dict, plan: dict, applied: list[dict], pipeline_problem: str | None, lang: str = "en",
+def render(record: dict, plan: dict, applied: list[dict], lang: str = "en",
            artifact_url: str = "", doc: str = "docs/launching-agent.md", max_len: int = 60000) -> str:
     """The plan comment. Every value in it is the marker's, a database id, a GitHub login or a comment id; with the YAML
     over ``max_len`` the comment links the workflow's artifact instead."""
@@ -188,8 +188,6 @@ def render(record: dict, plan: dict, applied: list[dict], pipeline_problem: str 
     rev = record["revision"]
     edits = ", ".join(t["edit"].format(layer=e["layer"], scheme=e["scheme"], id=e["id"]) for e in applied) or t["none"]
     pipeline = (plan.get("pipeline") or {}).get("kind") or t["unknown"]
-    if pipeline_problem:
-        pipeline = t["pipeline_problem"].format(kind=pipeline_problem, auto=pipeline)
     head = [marker(record), t["title"].format(id=record["id"]), "", t["intro"].format(n=record["seq"]), "",
             "| | |", "|---|---|",
             f"| {t['id']} | `{record['id']}` |",

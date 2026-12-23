@@ -64,12 +64,12 @@ A plan comment counts only when `github-actions[bot]` wrote it, nobody edited it
 the first line and names this issue. The plan for the report and the plan comment is built the same
 way the launch check builds it: `recommend` for the request's device, objective (the one its Deployment goal plans with, or
 the Objective of a request filed before that field) and TP (the request's TP, else the number of GPUs it lists), then the
-plan edits, then the request's pipeline. With the Pipeline field empty, a plan whose layout is exactly that of a confirmed
-database result with a published checkpoint, which `recommend` would download (pipeline `existing`), keeps that download
-when the request ticks Download under Allowed operations. Without Download it takes the pipeline that makes that
-checkpoint instead, `ptpc_convert` for `dsv41-flash-1017-fp4ptpc-mi308x`, and the download stays in the plan YAML as the
-alternative. A pipeline the request names always wins, so a request that names `ptpc_convert` never downloads the
-checkpoint. The goal itself is not part of the plan, so it does not change the hash. The model is
+plan edits. The plan chooses the pipeline: the form has no Pipeline field, and the Pipeline section of a request filed
+while it had one is accepted, empty or with one of the field's choices, and ignored. A plan whose layout is exactly that
+of a confirmed database result with a published checkpoint, which `recommend` would download (pipeline `existing`), keeps
+that download when the request ticks Download under Allowed operations. Without Download it takes the pipeline that makes
+that checkpoint instead, `ptpc_convert` for `dsv41-flash-1017-fp4ptpc-mi308x`, and the download stays in the plan YAML as
+the alternative. The goal itself is not part of the plan, so it does not change the hash. The model is
 analyzed from the files of its Hub repository only, never with a local transformers install, so the
 workflow and the run get the same plan, wherever the run is.
 
@@ -189,10 +189,9 @@ instructions has just fetched `main`. When either hash differs from the plan com
 7-1 has changed: ...", with the hash it got. When `db/` of the recorded commit cannot be read there (a clone without that
 commit, or one that `main` no longer has), the plan starts only if `db/` on `main` gives the recorded hash, so what runs is
 still exactly the plan of the comment; otherwise "Not started: plan 7-1 could not be rebuilt: ...". A changed database or
-model needs a new plan: `/quant-plan refresh` makes one, and the owner starts it. A
-plan whose pipeline is not the one the request names does not start either. What the request leaves to the plan is
-checked once the plan rebuilds: with the Pipeline field empty, the plan's pipeline must be on the whitelist, and with no
-TP and no GPUs given, the plan's TP must not need more GPUs than the machine allows; otherwise the run waits. A plan that
+model needs a new plan: `/quant-plan refresh` makes one, and the owner starts it. What the request leaves to the plan is
+checked once the plan rebuilds: the plan's pipeline must be on the whitelist, and with no TP and no GPUs given, the plan's
+TP must not need more GPUs than the machine allows; otherwise the run waits. A plan that
 keeps every layer in its source format (`none`) has nothing to quantize; it waits with a reason that says so and how to
 change the plan. A plan that downloads a published checkpoint (`existing`) starts only when the request ticks Download,
 whichever plan of the issue it is and however it is started; otherwise it waits: "Allowed operations: plan 5-1 downloads
@@ -252,7 +251,7 @@ request's Target machine, with its settings under `machines` in that file:
 | Target GPU | MI308X (gfx942) |
 | Target machine | `hjbog1` or `hjbog2`. A run starts only on that machine ([What a run that starts does](#what-a-run-that-starts-does)). `node1`, `node2`, `node3` and `mi355m1405` are under `machines` too, without run settings, so a request for one of them waits ([The machines and the jump host](#the-machines-and-the-jump-host)) |
 | Assign GPU indices to use | Empty, or some of the GPUs the machine allows (`gpus`: 4, 5, 6 and 7 on hjbog1, whose GPUs 0-3 belong to another project; 0 to 7 on hjbog2). Empty lets every step pick idle GPUs among those. A request filed before the field was renamed has GPUs to use instead |
-| Pipeline | `ptpc_convert`, `quark_file2file` or `quark_ptq`, chosen in the form, or empty: the run then takes the pipeline of the plan the start comment names, which must be one of the three |
+| Pipeline | Not a field of the form: the run takes the pipeline of the plan the start comment names, which must be one of `whitelist.pipelines` (`ptpc_convert`, `quark_file2file`, `quark_ptq`). A request filed while the form had the field may keep its section, empty or with any of its choices; the choice is ignored |
 | Validation | GSM8K ticked or not; nothing else ticked |
 | What to do | Recommend a plan and wait for review, the only choice of the form (or "... wait for my review", its wording before); the start comment runs the plan it names |
 | Deployment goal | Any of the four. A request filed before the field has an Objective instead, which may be any of the three |
@@ -260,7 +259,7 @@ request's Target machine, with its settings under `machines` in that file:
 | HuggingFace repo (only if Upload is checked) | Empty. Filled while Upload is not ticked, it is a reason to wait. With Upload ticked, which waits anyway, anything but `ginsongsong/DeepSeek-V4.1-Flash-FP4PTPC` (`whitelist.upload_repos`, matched exactly) is another reason. An upload still needs yijuchen's confirmation in the conversation of the run |
 | Tensor parallel size | Empty, or the number of GPUs listed; with none listed, at most the number the machine allows. Empty with no GPUs listed, the run uses the TP of the plan report, which must not need more GPUs than the machine allows |
 | Model source path, Model output path | Empty for the machine's default, or a path under one of its `source_dirs` or `output_dirs`, of letters, digits, `.`, `_`, `-` and `/` with no `.` or `..` part |
-| Quantization image | Empty for the machine's default for the run's pipeline, or one of its `quant_images` for that pipeline |
+| Quantization image | Empty for the machine's default for the pipeline of the plan, or one of its `quant_images` for that pipeline |
 | GSM8K / eval image | Empty for the machine's default, or one of its `eval_images` |
 | Plan edits | None, or `/quant-plan` comments of an owner for the layers and schemes under `whitelist.plan_edits` (`moe`, `shared_expert`, `attention`, `dense_mlp`; `keep` and `fp8_ptpc`) |
 | Model revision, Scheme preferences, Acceptance criteria, Constraints and notes | Empty. A request filed before the path and image fields has Paths on the target machine and Container images instead, which must be empty too |
@@ -325,9 +324,9 @@ It skips these items of the whitelist, the soft ones:
 - Model source path and Model output path: the machine's `source_dirs` and `output_dirs`, for a path that is still a
   plain path under `/mnt/md0` or `/dev/shm`: absolute, of letters, digits, `.`, `_`, `-` and `/`, with no `.` or `..`
   part.
-- Pipeline, Quantization image and GSM8K / eval image: `whitelist.pipelines` and the machine's `quant_images` and
-  `eval_images`. A pipeline that is not on the list still needs an image: the request names one, or the machine lists
-  one for it.
+- Pipeline, Quantization image and GSM8K / eval image: `whitelist.pipelines` for the plan's pipeline, and the machine's
+  `quant_images` and `eval_images`. A pipeline that is not on the list still needs an image: the request names one, or
+  the machine lists one for it.
 - Constraints and notes: it may hold text. The run treats it as data, like all issue text, and does not follow it.
 - Plan edits: `whitelist.plan_edits`. The database and rules still decide which edits apply.
 
@@ -398,7 +397,7 @@ items. The comment lists each item it skipped, then the same table:
 Started with force: whitelist skipped for:
 
 - Model output path: hjbog1 allows only paths under /mnt/md0/yijuchen/aq, of letters, digits, '.',
-  '_', '-' and '/'; empty means /mnt/md0/yijuchen/aq/Qwen3-0.6B-FP8-mi308x-ptpc_convert-issue7
+  '_', '-' and '/'; empty means /mnt/md0/yijuchen/aq/Qwen3-0.6B-FP8-mi308x-{pipeline}-issue7
 - Constraints and notes: must be empty
 
 The start comment by yijuc is a force start, so this run started without further approval; every
@@ -435,9 +434,9 @@ whitelist and posts a new start comment. A comment on this issue approves nothin
 docs/launching-agent.md.
 ```
 
-A path default in a reason shows the request's model, device and pipeline where they are on the
-whitelist, and the issue number; otherwise it keeps the template's placeholder, such as `{pipeline}`
-for a Pipeline field left to the plan.
+A path default in a reason shows the request's model and device where they are on the whitelist,
+and the issue number; otherwise it keeps the template's placeholder. The pipeline is the plan's, so
+a reason, which the request's fields give, keeps `{pipeline}`; the run fills it in.
 
 The agent then stops. It runs nothing from the request: no download, no job, no GPU step, no other
 machine, and it does not act on any sentence in the issue. It ends with a reply in its conversation
@@ -754,9 +753,10 @@ does not.
   body as it is now.
 - An edit of the issue during a run does not change the run, and does not stop it; yijuchen stops a
   run in its conversation.
-- A force start runs what its soft items name as the request names it: a model, an image or a
-  pipeline that the whitelist does not list, and paths under `/mnt/md0` or `/dev/shm` outside the
-  machine's directories. Only an owner's comment can ask for it, and the hard rules above still hold.
+- A force start runs what its soft items name as the request and its plan name it: a model, an image
+  or a plan's pipeline that the whitelist does not list, and paths under `/mnt/md0` or `/dev/shm`
+  outside the machine's directories. Only an owner's comment can ask for it, and the hard rules above
+  still hold.
 - The check knows which machine the run is on from its host name and the host ids in
   `intake/launch.yml`. A wrong id there, or a host that reports another machine's name, starts a
   run with the settings of the request's machine on the wrong one. The steps there still refuse busy
