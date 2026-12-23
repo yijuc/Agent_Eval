@@ -44,9 +44,19 @@ FREE_TEXT = ("revision", "preferences", "acceptance", "paths", "images", "notes"
 # Every job container mounts MOUNT and shares the host's /dev/shm (docker run --ipc=host).
 SEEN_DIRS = (intake.MOUNT + "/", "/dev/shm/")
 SEEN_ROOTS = (intake.MOUNT, "/dev/shm")
-MACHINE_KEYS = ("host_ids", "models", "gpus", "quant_images", "eval_images", "source_dirs", "output_dirs", "source", "output",
-                "work_dir", "port")
+# Every machine has the route keys and may have host_ids; only a machine on whitelist.machines needs the run keys.
+ROUTE_KEYS = ("device", "ssh_user")
+RUN_KEYS = ("models", "gpus", "quant_images", "eval_images", "source_dirs", "output_dirs", "source", "output", "work_dir",
+            "port")
+MACHINE_KEYS = ("host_ids", *ROUTE_KEYS, *RUN_KEYS)
+JUMP_KEYS = ("alias", "worker", "identity_file")
 HOST_ID_RE = re.compile(r"[0-9a-f]{16}")
+SSH_USER_RE = re.compile(r"[a-z_][a-z0-9_.-]{0,31}")
+WORKER_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?")
+KEY_PATH_RE = re.compile(r"~?(/[A-Za-z0-9._-]+)+")
+HOST_NAME_RE = re.compile(r"(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
+# The untracked file of the checkout that gives `launch machines` the addresses (.gitignore lists it).
+HOSTS_FILE = ".aq-hosts.yml"
 # Names that other machines have too, so they never identify a machine.
 LOOPBACK_NAMES = {"localhost", "localhost4", "localhost6", "ip6-localhost", "ip6-loopback"}
 PLAIN_PATH_RE = re.compile(r"(/[A-Za-z0-9._-]+)+")
@@ -112,19 +122,24 @@ def _images(value: Any, spec: dict) -> bool:
     return isinstance(value, list) and bool(value) and all(isinstance(v, str) and re.fullmatch(spec["pattern"], v) for v in value)
 
 
-def _machine_problems(name: str, machine: dict, specs: dict, pipelines: list[str], taken: dict | None = None) -> list[str]:
+def _machine_problems(name: str, machine: dict, specs: dict, pipelines: list[str], taken: dict | None = None,
+                      runs: bool = True) -> list[str]:
     """What is wrong with one entry under machines; ``pipelines`` are the whitelisted ones, which each need an image.
-    ``taken`` maps each host id seen so far to the entry that lists it, so that no id names two machines."""
+    ``taken`` maps each host id seen so far to the entry that lists it, so that no id names two machines. A machine that
+    ``runs`` (one on whitelist.machines) needs the run settings; any other may leave them all out."""
     out = []
     unknown = sorted(str(k) for k in set(machine) - set(MACHINE_KEYS))
     if "image" in unknown:
         out.append(f"{name}.image was split into quant_images, per pipeline, and eval_images")
     elif unknown:
         out.append(f"{name} has settings that intake/launch.yml does not use: {', '.join(unknown)}")
-    models = machine.get("models")
-    if models is not None and models != ["*"] \
-            and not (isinstance(models, list) and all(isinstance(m, str) and intake.HF_ID_RE.fullmatch(m) for m in models)):
-        out.append(f"{name}.models must be [\"*\"] or list HuggingFace ids")
+    devices = intake.option_values(specs["device"])
+    if machine.get("device") not in devices:
+        out.append(f"{name}.device must be the machine's GPU as a value of the {specs['device']['label']} field: "
+                   f"{', '.join(devices)}")
+    user = machine.get("ssh_user")
+    if not isinstance(user, str) or not SSH_USER_RE.fullmatch(user):
+        out.append(f"{name}.ssh_user must be the user the jump host logs in as: lowercase letters, digits, '_', '.' and '-'")
     ids = machine.get("host_ids")
     if ids is not None:
         if not isinstance(ids, list) or not ids or len(set(map(str, ids))) != len(ids) \
@@ -135,6 +150,18 @@ def _machine_problems(name: str, machine: dict, specs: dict, pipelines: list[str
             for i in ids:
                 if taken.setdefault(i, name) != name:
                     out.append(f"{name}.host_ids lists {i}, which {taken[i]}.host_ids lists too")
+    if runs or set(machine) & set(RUN_KEYS):
+        out += _run_problems(name, machine, specs, pipelines)
+    return out
+
+
+def _run_problems(name: str, machine: dict, specs: dict, pipelines: list[str]) -> list[str]:
+    """What is wrong with the run settings of one entry under machines."""
+    out = []
+    models = machine.get("models")
+    if models is not None and models != ["*"] \
+            and not (isinstance(models, list) and all(isinstance(m, str) and intake.HF_ID_RE.fullmatch(m) for m in models)):
+        out.append(f"{name}.models must be [\"*\"] or list HuggingFace ids")
     gpus = machine.get("gpus")
     if not isinstance(gpus, list) or not gpus or len(set(map(str, gpus))) != len(gpus) \
             or not all(isinstance(g, int) and not isinstance(g, bool) and 0 <= g <= 7 for g in gpus):
@@ -165,9 +192,34 @@ def _machine_problems(name: str, machine: dict, specs: dict, pipelines: list[str
     return out
 
 
+def _jump_problems(jump: Any, specs: dict, machines: dict) -> list[str]:
+    """What is wrong with jump_host, the host that reaches every machine with ssh."""
+    if not isinstance(jump, dict):
+        return ["jump_host must hold the alias, worker and identity_file of the host that reaches the machines with ssh"]
+    out = []
+    unknown = sorted(str(k) for k in set(jump) - set(JUMP_KEYS))
+    if unknown:
+        out.append(f"jump_host has settings that intake/launch.yml does not use: {', '.join(unknown)}")
+    alias = jump.get("alias")
+    if not isinstance(alias, str) or not re.fullmatch(specs["machine"]["pattern"], alias):
+        out.append("jump_host.alias must be an SSH alias")
+    elif alias in machines:
+        out.append(f"jump_host.alias {alias} must not be one of the machines: no job runs on the jump host")
+    worker = jump.get("worker")
+    if not isinstance(worker, str) or not WORKER_RE.fullmatch(worker):
+        out.append("jump_host.worker must be the jump host's Cursor worker id: its first 8 hex digits (lowercase), "
+                   "or the whole id")
+    key = jump.get("identity_file")
+    if not isinstance(key, str) or not KEY_PATH_RE.fullmatch(key) or key.endswith(".pub"):
+        out.append("jump_host.identity_file must be the path of the private key on the jump host, absolute or under ~/, "
+                   "of letters, digits, '.', '_', '-' and '/'")
+    return out
+
+
 def load_settings(schema: dict, root: Path = REPO_ROOT) -> dict:
-    """intake/launch.yml, checked against the form: every whitelisted value must be one the form can produce, and each
-    machine's defaults must be values its own settings allow."""
+    """intake/launch.yml, checked against the form: every whitelisted value must be one the form can produce, each
+    machine names its GPU and the user the jump host logs in as, and each whitelisted machine's defaults must be values
+    its own settings allow."""
     data = yamlio.load(root / intake.LAUNCH_PATH) or {}
     specs = {f["id"]: f for f in intake.fields(schema)}
     problems: list[str] = []
@@ -212,9 +264,10 @@ def load_settings(schema: dict, root: Path = REPO_ROOT) -> dict:
         if not isinstance(name, str) or not re.fullmatch(specs["machine"]["pattern"], name):
             problems.append(f"machines must be named by SSH aliases, not {name!r}")
         elif isinstance(machine, dict):
-            problems += _machine_problems(f"machines.{name}", machine, specs, pipelines, taken)
+            problems += _machine_problems(f"machines.{name}", machine, specs, pipelines, taken, runs=name in names)
         elif name not in names:
             problems.append(f"machines.{name} must hold settings")
+    problems += _jump_problems(data.get("jump_host"), specs, machines)
     if problems:
         raise QuantError(f"{intake.LAUNCH_PATH}: " + "; ".join(problems))
     return data
@@ -636,6 +689,45 @@ def body_reason(record: dict, start: dict, facts: dict) -> str | None:
     return (f"plan {record['id']} was made from another version of the issue body (body hash {record['body']}, now {now}), "
             "and an earlier plan starts only on the body it was made from; an owner starts the newest plan, "
             f"{planrecord.latest(found)['id']}")
+
+
+def load_addresses(path: Path, settings: dict) -> dict[str, str]:
+    """The addresses that ``path`` (an untracked .aq-hosts.yml) gives the machines and the jump host of intake/launch.yml:
+    ``{alias: address}``. The repository holds no machine address, so only this file has them."""
+    try:
+        data = yamlio.load(path)
+    except Exception as exc:  # yaml.YAMLError and decoding errors both land here
+        mark = getattr(exc, "problem_mark", None)
+        raise QuantError(f"{path}: not valid YAML" + (f" (line {mark.line + 1})" if mark else "")) from None
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise QuantError(f"{path}: must map SSH aliases to addresses, one '<alias>: <address>' line per machine")
+    known = [*settings["machines"], settings["jump_host"]["alias"]]
+    out: dict[str, str] = {}
+    for alias, address in data.items():
+        if alias not in known:
+            raise QuantError(f"{path}: {alias!r} is neither a machine of {intake.LAUNCH_PATH} nor its jump host "
+                             f"({', '.join(known)})")
+        if not isinstance(address, str) or not (_address(address) or HOST_NAME_RE.fullmatch(address)):
+            raise QuantError(f"{path}: the address of {alias} must be a host name or an IP address")
+        out[alias] = address
+    return out
+
+
+def routes(settings: dict, addresses: dict[str, str]) -> list[dict]:
+    """How the jump host reaches each machine of intake/launch.yml, in the file's order: the machine's GPU, the user it
+    logs in as, whether it is on whitelist.machines (so a start comment may run there), its address from ``addresses``
+    (None when they lack it) and the ssh command that logs in from the jump host, with <alias address> for a missing
+    address."""
+    key = settings["jump_host"]["identity_file"]
+    out = []
+    for name, machine in settings["machines"].items():
+        address = addresses.get(name)
+        out.append({"machine": name, "device": machine["device"], "user": machine["ssh_user"],
+                    "whitelisted": name in settings["whitelist"]["machines"], "address": address,
+                    "ssh": f"ssh -i {key} -o BatchMode=yes {machine['ssh_user']}@{address or f'<{name} address>'}"})
+    return out
 
 
 def host_id(name: str) -> str:

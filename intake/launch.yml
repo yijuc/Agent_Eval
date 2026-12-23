@@ -1,5 +1,6 @@
 # The launch whitelist: what an owner's start comment may run without further approval, and how
-# such a run is set up. `launch check` reads this file; see docs/launching-agent.md.
+# such a run is set up; and the test machines, with the jump host that reaches them. `launch check`
+# and `launch machines` read this file; see docs/launching-agent.md.
 #
 # A request fits the whitelist when every field under whitelist has one of the listed values, the
 # GPU, path and image fields are empty or allowed by the target machine's settings under machines,
@@ -25,7 +26,8 @@ whitelist:
     - deepseek-ai/DeepSeek-V4.1-Flash-1017
   # Target GPU: MI308X is gfx942.
   devices: [mi308x]
-  # Target machine: SSH aliases; each needs an entry under machines below.
+  # Target machine: SSH aliases; each needs an entry with run settings under machines below. node1 to
+  # node3 are listed there too, but not here, so no start comment runs on them.
   machines: [hjbog1, hjbog2]
   # Pipeline: the request names one of these, or leaves it empty and the run takes the pipeline
   # of the plan its start comment names, which must be one of these.
@@ -56,11 +58,33 @@ whitelist:
     layers: [moe, shared_expert, attention, dense_mlp]
     schemes: [keep, fp8_ptpc]
 
-# What a whitelisted run may use on each machine, and what it uses where the request leaves a field
-# empty. A run starts only on the machine the request names, which launch check finds from the host
-# name through host_ids; the checkout's untracked .aq-machine (or AQ_MACHINE) is only a cross-check.
+# How people and agents reach the machines below: the jump host logs in to each of them with ssh, its
+# key and no password, as `launch machines` prints it. The jump host is a Cursor self-hosted worker (My
+# Machines) without an AMD GPU and is no test machine: run only ssh there, one agent at a time, and keep
+# no file there (no checkout, job, log or result), so no job, inference or benchmark runs on it. Its
+# worker serves no repository, so the Automation never sends a run there: the Automation's runs go to
+# the worker on hjbog2 and never use ssh (docs/launching-agent.md).
+#   alias          The jump host's name; it is not one of the machines.
+#   worker         Its Cursor worker id: the first 8 hex digits, or the whole id.
+#   identity_file  The private key on the jump host that every machine accepts.
+# The repository holds no machine address (AGENTS.md, hard rule 2): `launch machines` reads the
+# addresses, the jump host's too, from .aq-hosts.yml, an untracked file of the checkout with one
+# "<alias>: <address>" line per machine.
+jump_host:
+  alias: eveline_oasis
+  worker: "56da0804"
+  identity_file: "~/.ssh/id_ed25519"
+
+# Every test machine by SSH alias: its GPU, how the jump host logs in and how launch check finds it. A
+# machine on whitelist.machines also has run settings: what a whitelisted run may use there, and what
+# it uses where the request leaves a field empty. A run starts only on the machine the request names,
+# which launch check finds from the host name through host_ids; the checkout's untracked .aq-machine
+# (or AQ_MACHINE) is only a cross-check.
+#   device        The machine's GPU, as a value of the Target GPU field.
+#   ssh_user      The user the jump host logs in as.
 #   host_ids      The machine's host names, the FQDN and the short name, as host ids: the first 16 hex
 #                 digits of the sha256 of the lowercased name. `launch host-id` prints them.
+# Run settings, which a machine off whitelist.machines leaves out:
 #   gpus          Assign GPU indices to use: the request lists some of these, or none, and then every
 #                 step picks idle GPUs (0% use, at most 5% memory) among these. Every step that uses
 #                 a GPU refuses one that is not idle when it starts.
@@ -79,6 +103,8 @@ whitelist:
 #   port          The GSM8K server's port; eval refuses it when something already listens there.
 machines:
   hjbog1:
+    device: mi308x
+    ssh_user: yijuchen
     host_ids: ["a708b5e7136c37cf", "7a4b1d0422cb0249"]
     # GPUs 0-3 belong to another project (the ka28-pd sglang server).
     gpus: [4, 5, 6, 7]
@@ -99,6 +125,8 @@ machines:
     work_dir: /mnt/md0/yijuchen/agent-quant-work/issue{issue}
     port: 31000
   hjbog2:
+    device: mi308x
+    ssh_user: yijuchen
     host_ids: ["d1a97607a56c5762", "30207b5e25681acb"]
     # Any model, and any path under /mnt/md0 or /dev/shm.
     models: ["*"]
@@ -118,3 +146,17 @@ machines:
     output: /mnt/md0/yijuchen/aq/{model}-{device}-{pipeline}-issue{issue}
     work_dir: /mnt/md0/yijuchen/agent-quant-work/issue{issue}
     port: 31000
+  # Off whitelist.machines, so without run settings. Their host ids are those of the short host names;
+  # nobody has run `launch host-id` there yet.
+  node1:
+    device: mi308x
+    ssh_user: root123
+    host_ids: ["ddf7249264e9241f"]
+  node2:
+    device: mi308x
+    ssh_user: root123
+    host_ids: ["4831223afd0d3850"]
+  node3:
+    device: mi325x
+    ssh_user: root123
+    host_ids: ["d44a6c68b0514391"]

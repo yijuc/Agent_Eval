@@ -5,8 +5,8 @@ A Cursor Automation starts a run when an owner comments the start keyword on an 
 machine whose worker serves this repository. While no worker does, every run fails before it starts
 and nothing answers on the issue; you can still hand a request to an agent as the
 [user guide](user-guide.md#3-hand-the-request-to-an-agent) says. This page describes the launch
-check that every run started from an issue goes through, the whitelist it applies, and the
-Automation.
+check that every run started from an issue goes through, the whitelist it applies, the test machines
+with the jump host that reaches them, and the Automation.
 
 ## How a run starts
 
@@ -250,7 +250,7 @@ request's Target machine, with its settings under `machines` in that file:
 |---|---|
 | Model | `Qwen/Qwen3-0.6B-FP8` or `deepseek-ai/DeepSeek-V4.1-Flash-1017`, matched exactly; a machine with its own `models` setting replaces this list (hjbog2 takes any model) |
 | Target GPU | MI308X (gfx942) |
-| Target machine | `hjbog1` or `hjbog2`. A run starts only on that machine ([What a run that starts does](#what-a-run-that-starts-does)) |
+| Target machine | `hjbog1` or `hjbog2`. A run starts only on that machine ([What a run that starts does](#what-a-run-that-starts-does)). `node1`, `node2` and `node3` are under `machines` too, without run settings, so a request for one of them waits ([The machines and the jump host](#the-machines-and-the-jump-host)) |
 | Assign GPU indices to use | Empty, or some of the GPUs the machine allows (`gpus`: 4, 5, 6 and 7 on hjbog1, whose GPUs 0-3 belong to another project; 0 to 7 on hjbog2). Empty lets every step pick idle GPUs among those. A request filed before the field was renamed has GPUs to use instead |
 | Pipeline | `ptpc_convert`, `quark_file2file` or `quark_ptq`, chosen in the form, or empty: the run then takes the pipeline of the plan the start comment names, which must be one of the three |
 | Validation | GSM8K ticked or not; nothing else ticked |
@@ -489,9 +489,9 @@ gets "Not started", and the agent runs nothing on a GPU there, not even after an
 `launch check` reads this host's names (`hostname`, the FQDN and `hostname -f`, each with its first
 label) and looks for their host ids under `machines.<alias>.host_ids` in `intake/launch.yml`. A host
 id is the first 16 hex digits of the sha256 of the lowercased name. The file lists the ids of each
-machine's FQDN and short name, not the names, because the repository holds no host names
-([AGENTS.md](../AGENTS.md), hard rule 2). The one machine whose ids match is the run's machine. A
-host that no machine lists gets "Not started" with its host ids.
+machine's FQDN and short name (node1 to node3: only the short name's), not the names, because the
+repository holds no host names ([AGENTS.md](../AGENTS.md), hard rule 2). The one machine whose ids
+match is the run's machine. A host that no machine lists gets "Not started" with its host ids.
 
 `AQ_MACHINE`, which step 1 of the instructions reads from the checkout's untracked `.aq-machine` (or
 else takes from the worker's environment), is only a cross-check. When it names another machine
@@ -548,6 +548,44 @@ answers that the start comment must be that line and nothing else.
 
 Do not write the keyword in other comments either, for example when discussing the process: in your
 own comment it counts as a start comment.
+
+## The machines and the jump host
+
+`intake/launch.yml` lists every test machine under `machines` by its SSH alias, with its GPU
+(`device`) and the user that logs in (`ssh_user`). Each is reached from the jump host
+`eveline_oasis` (`jump_host`), a My Machines worker (`56da0804`) that logs in with ssh, its key
+`~/.ssh/id_ed25519` and no password:
+
+| Machine | GPU | User | A start comment for it |
+|---|---|---|---|
+| hjbog1 | MI308X (gfx942) | yijuchen | May start a run there (`whitelist.machines`) |
+| hjbog2 | MI308X (gfx942) | yijuchen | May start a run there; the Automation's worker runs on hjbog2 |
+| node1 | MI308X (gfx942) | root123 | Waits: not on the whitelist, and no run settings |
+| node2 | MI308X (gfx942) | root123 | Waits: not on the whitelist, and no run settings |
+| node3 | MI325X (gfx942) | root123 | Waits: not on the whitelist, no run settings, and MI325X is no whitelisted Target GPU |
+
+`python3 scripts/quant_cli.py launch machines` prints, for each machine, the command to run on
+`eveline_oasis`, such as `ssh -i ~/.ssh/id_ed25519 -o BatchMode=yes root123@<address>`, and
+`--json` gives the same for a script. The repository holds no address
+([AGENTS.md](../AGENTS.md), hard rule 2): the command reads them from `.aq-hosts.yml` in the
+checkout, which git ignores, with one `<alias>: <address>` line for each machine and for
+`eveline_oasis`, or from the file that `--hosts` names. Without it, the commands show
+`<alias address>`.
+
+`eveline_oasis` has no AMD GPU and is not a test machine. Run only ssh there, one agent at a time,
+and keep no file there: no checkout, job, log or result. Its worker serves no repository, so the
+Automation never sends a run to it. An agent there runs each command over ssh in the Target
+machine's own checkout (`/mnt/md0/yijuchen/Agent_Quant` on hjbog1 and hjbog2), so GPU work still
+runs only through a job that `generate` wrote on the machine the request names
+([AGENTS.md](../AGENTS.md), hard rule 6).
+
+The Automation does not use the jump host: its runs go to the worker on hjbog2
+([Starting the worker](#starting-the-worker)), which checks the machine it runs on and never uses
+ssh, and `.aq-machine` stays an optional cross-check there. node1 to node3 have only their GPU, user
+and host ids, those of their short host names; `launch host-id` on each confirms them. Before a start
+comment may run there, a reviewed commit adds the machine to `whitelist.machines` with its run
+settings (`gpus`, images, directories, `work_dir` and `port`), and for node3 adds `mi325x` to
+`whitelist.devices`.
 
 ## Setting up the Automation
 
@@ -640,9 +678,10 @@ routing and visibility) and starts nothing. If the worker exits, the loop starts
 it, press Ctrl-C, then again within 15 seconds. With `--verbose`, the start log shows
 `Derived repo label from git origin` and `Worker labels` with `repo=yijuc/Agent_Quant`; without
 that label the worker serves no repository. With the repository selected, a run may go to any
-worker of the owner that serves it, so start one only on a machine as above. Run one such worker
-per machine. With workers on hjbog1 and hjbog2, a start comment may reach either: on the other
-machine a request that fits gets "Not started", and the owner comments again.
+worker of the owner that serves it, so start one only on a machine as above, and never on the jump
+host `eveline_oasis` ([The machines and the jump host](#the-machines-and-the-jump-host)). Run one
+such worker per machine. With workers on hjbog1 and hjbog2, a start comment may reach either: on the
+other machine a request that fits gets "Not started", and the owner comments again.
 
 ### When a start comment gets no answer
 

@@ -3,4 +3,5 @@ __pycache__/
 /run/
 /.venv
 /.aq-machine
+/.aq-hosts.yml
 .cursor/plans/
