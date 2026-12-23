@@ -299,9 +299,9 @@ torch 2.12 and 0.13 needs Python 3.11 or later ([db/tools.yml](../db/tools.yml))
 pipelines therefore run in `aq-quark-test:0.13`, the image built from
 [docker/quark.Dockerfile](../docker/quark.Dockerfile), and serve GSM8K in the sglang image. That
 tag is local to each machine and in no registry, so a machine builds it before its settings name
-it. It exists on hjbog1; hjbog2's settings name it too, but nobody has checked that it exists there,
-and neither has anyone checked the 20261204 sglang image there. `preflight` refuses a missing image.
-No Quark job has run from a start comment yet.
+it. It exists on hjbog1 and hjbog2, and the 20261204 sglang image exists on hjbog2. `preflight`
+refuses a missing image, and for `quark_ptq` an image in which `quark-cli` does not start. No Quark
+job has run from a start comment yet.
 
 ## The force start
 

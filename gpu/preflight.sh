@@ -49,6 +49,12 @@ case "${PIPELINE:-}" in
     # amd-quark has to import with the image's torch (0.11.2 does not on torch 2.12).
     versions="$(aq_docker "" python3 -c 'import quark, torch; print("amd-quark", quark.__version__, "torch", torch.__version__)' 2>&1)" \
       || aq_die "amd-quark does not import in $IMAGE: $versions"
+    if [ "$PIPELINE" = quark_ptq ]; then
+      # quark-cli imports all its subcommands when it starts, the ONNX ones too: without amd-quark's
+      # cli extra (docker/quark.Dockerfile) it stops at `import onnxruntime`.
+      cli="$(aq_docker "" quark-cli torch-llm-ptq --help 2>&1)" \
+        || aq_die "quark-cli does not start in $IMAGE: $(printf '%s\n' "$cli" | grep . | tail -n 1)"
+    fi
     ;;
 esac
 
