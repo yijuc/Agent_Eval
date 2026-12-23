@@ -250,7 +250,7 @@ request's Target machine, with its settings under `machines` in that file:
 |---|---|
 | Model | `Qwen/Qwen3-0.6B-FP8` or `deepseek-ai/DeepSeek-V4.1-Flash-1017`, matched exactly; a machine with its own `models` setting replaces this list (hjbog2 takes any model) |
 | Target GPU | MI308X (gfx942) |
-| Target machine | `hjbog1` or `hjbog2`. A run starts only on that machine ([What a run that starts does](#what-a-run-that-starts-does)). `node1`, `node2` and `node3` are under `machines` too, without run settings, so a request for one of them waits ([The machines and the jump host](#the-machines-and-the-jump-host)) |
+| Target machine | `hjbog1` or `hjbog2`. A run starts only on that machine ([What a run that starts does](#what-a-run-that-starts-does)). `node1`, `node2`, `node3` and `mi355m1405` are under `machines` too, without run settings, so a request for one of them waits ([The machines and the jump host](#the-machines-and-the-jump-host)) |
 | Assign GPU indices to use | Empty, or some of the GPUs the machine allows (`gpus`: 4, 5, 6 and 7 on hjbog1, whose GPUs 0-3 belong to another project; 0 to 7 on hjbog2). Empty lets every step pick idle GPUs among those. A request filed before the field was renamed has GPUs to use instead |
 | Pipeline | `ptpc_convert`, `quark_file2file` or `quark_ptq`, chosen in the form, or empty: the run then takes the pipeline of the plan the start comment names, which must be one of the three |
 | Validation | GSM8K ticked or not; nothing else ticked |
@@ -489,9 +489,10 @@ gets "Not started", and the agent runs nothing on a GPU there, not even after an
 `launch check` reads this host's names (`hostname`, the FQDN and `hostname -f`, each with its first
 label) and looks for their host ids under `machines.<alias>.host_ids` in `intake/launch.yml`. A host
 id is the first 16 hex digits of the sha256 of the lowercased name. The file lists the ids of each
-machine's FQDN and short name (node1 to node3: only the short name's), not the names, because the
-repository holds no host names ([AGENTS.md](../AGENTS.md), hard rule 2). The one machine whose ids
-match is the run's machine. A host that no machine lists gets "Not started" with its host ids.
+machine's FQDN and short name (node1 to node3 and mi355m1405: only the short name's), not the
+names, because the repository holds no host names ([AGENTS.md](../AGENTS.md), hard rule 2). The one
+machine whose ids match is the run's machine. A host that no machine lists gets "Not started" with
+its host ids.
 
 `AQ_MACHINE`, which step 1 of the instructions reads from the checkout's untracked `.aq-machine` (or
 else takes from the worker's environment), is only a cross-check. When it names another machine
@@ -565,6 +566,7 @@ own comment it counts as a start comment.
 | node1 | MI308X (gfx942) | root123 | Waits: not on the whitelist, and no run settings |
 | node2 | MI308X (gfx942) | root123 | Waits: not on the whitelist, and no run settings |
 | node3 | MI325X (gfx942) | root123 | Waits: not on the whitelist, no run settings, and MI325X is no whitelisted Target GPU |
+| mi355m1405 | MI355X (gfx950) | yijuchen | Waits: not on the whitelist, no run settings, and MI355X is no whitelisted Target GPU |
 
 `python3 scripts/quant_cli.py launch machines` prints, for each machine, the command to run on
 `eveline_oasis`, such as `ssh -i ~/.ssh/id_ed25519 -o BatchMode=yes root123@<address>`, and
@@ -583,11 +585,12 @@ runs only through a job that `generate` wrote on the machine the request names
 
 The Automation does not use the jump host: its runs go to the worker on hjbog2
 ([Starting the worker](#starting-the-worker)), which checks the machine it runs on and never uses
-ssh, and `.aq-machine` stays an optional cross-check there. node1 to node3 have only their GPU, user
-and host ids, those of their short host names; `launch host-id` on each confirms them. Before a start
-comment may run there, a reviewed commit adds the machine to `whitelist.machines` with its run
-settings (`gpus`, images, directories, `work_dir` and `port`), and for node3 adds `mi325x` to
-`whitelist.devices`.
+ssh, and `.aq-machine` stays an optional cross-check there. node1 to node3 and mi355m1405 have only
+their GPU, user and host ids, those of their short host names; `launch host-id` on each confirms
+them. Before a start comment may run there, a reviewed commit adds the machine to
+`whitelist.machines` with its run settings (`gpus`, images, directories, `work_dir` and `port`), and
+adds its GPU to `whitelist.devices` when it is not MI308X (`mi325x` for node3, `mi355x` for
+mi355m1405).
 
 ## Setting up the Automation
 

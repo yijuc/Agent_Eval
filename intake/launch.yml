@@ -27,7 +27,7 @@ whitelist:
   # Target GPU: MI308X is gfx942.
   devices: [mi308x]
   # Target machine: SSH aliases; each needs an entry with run settings under machines below. node1 to
-  # node3 are listed there too, but not here, so no start comment runs on them.
+  # node3 and mi355m1405 are listed there too, but not here, so no start comment runs on them.
   machines: [hjbog1, hjbog2]
   # Pipeline: the request names one of these, or leaves it empty and the run takes the pipeline
   # of the plan its start comment names, which must be one of these.
@@ -160,3 +160,7 @@ machines:
     device: mi325x
     ssh_user: root123
     host_ids: ["d44a6c68b0514391"]
+  mi355m1405:
+    device: mi355x
+    ssh_user: yijuchen
+    host_ids: ["345be47d07c6071f"]
