@@ -19,16 +19,24 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || aq_die "image $IMAGE is not on 
 [ -n "${MOUNT:-}" ] || aq_die "set MOUNT to the host directory the container sees"
 [ -z "${GPUS:-}" ] || aq_need_idle "$GPUS"
 
-if [ "${PIPELINE:-}" != existing ]; then
+if [ "${PIPELINE:-}" = eval ]; then
+  # An accuracy test reads the checkpoint at OUTPUT_PATH, and the source model when SOURCE_EVAL=1 runs it too.
+  [ -f "${OUTPUT_PATH:?set OUTPUT_PATH}/config.json" ] || aq_die "$OUTPUT_PATH has no config.json: the checkpoint to test is not there"
+  if [ "${SOURCE_EVAL:-0}" = 1 ]; then
+    [ -f "${MODEL_PATH:?set MODEL_PATH}/config.json" ] || aq_die "$MODEL_PATH has no config.json: the source model to run once is not there"
+  fi
+elif [ "${PIPELINE:-}" != existing ]; then
   [ -f "${MODEL_PATH:?set MODEL_PATH}/config.json" ] || aq_die "$MODEL_PATH has no config.json"
 fi
-aq_need_absent "${OUTPUT_PATH:?set OUTPUT_PATH}"
+[ "${PIPELINE:-}" = eval ] || aq_need_absent "${OUTPUT_PATH:?set OUTPUT_PATH}"
 for p in "${MODEL_PATH:-}" "$OUTPUT_PATH" "${REFERENCE_PATH:-}" "${AQ_REPO:-$PWD}"; do
   [ -z "$p" ] && continue
   # Every job container mounts MOUNT and shares the host's /dev/shm (docker run --ipc=host).
   case "$p" in "$MOUNT"/*|/dev/shm/*) ;; *) aq_die "$p is outside MOUNT=$MOUNT and /dev/shm, so the container cannot see it" ;; esac
 done
-free_gb="$(aq_need_space "$(dirname "$OUTPUT_PATH")" "$(( ${NEED_BYTES:-0} * 11 / 10 ))")"
+need=$(( ${NEED_BYTES:-0} * 11 / 10 ))
+[ "${PIPELINE:-}" != eval ] || need=0
+free_gb="$(aq_need_space "$(dirname "$OUTPUT_PATH")" "$need")"
 for var in TMPDIR TORCH_EXTENSIONS_DIR TRITON_CACHE_DIR; do
   [ -n "${!var:-}" ] || aq_warn "$var is not set: caches go to the container's default location"
 done

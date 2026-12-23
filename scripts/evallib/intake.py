@@ -152,9 +152,14 @@ def schema_problems(schema: dict) -> list[str]:
                 problems.append(f"{where}: required_when names {other}, which is not a dropdown field")
             elif not _on_form(target):
                 problems.append(f"{where}: required_when names {other}, which the form no longer shows")
-            elif value not in [v for _, v in _choices(target)]:
-                problems.append(f"{where}: required_when value {value!r} is not a value of {other}")
+            elif not _when(value) or any(v not in [c for _, c in _choices(target)] for v in _when(value)):
+                problems.append(f"{where}: required_when value {value!r} is not a value of {other}, or a list of them")
     return problems
+
+
+def _when(value: Any) -> list:
+    """The values of a required_when condition: one value, or a list of them."""
+    return list(value) if isinstance(value, list) else [value]
 
 
 def load_schema(root: Path = REPO_ROOT) -> dict:
@@ -169,9 +174,11 @@ def _requirement(spec: dict, schema: dict) -> str:
     """The requirement the form and the template state. A condition on a choice the form no longer offers still holds
     for requests filed earlier, but the form does not state it."""
     by_id = {f["id"]: f for f in fields(schema)}
-    shown = {k: v for k, v in (spec.get("required_when") or {}).items() if v in option_values(by_id[k])}
-    if shown:
-        parts = [f"{by_id[k]['label']} is \"{_option_for(by_id[k], v)}\"" for k, v in shown.items()]
+    shown = {k: [v for v in _when(when) if v in option_values(by_id[k])]
+             for k, when in (spec.get("required_when") or {}).items()}
+    if any(shown.values()):
+        parts = [f"{by_id[k]['label']} is " + " or ".join(f"\"{_option_for(by_id[k], v)}\"" for v in values)
+                 for k, values in shown.items() if values]
         return "Required when " + " and ".join(parts) + "."
     return "Required." if spec.get("required") else "Optional."
 
@@ -362,10 +369,13 @@ def check(body: str, schema: dict) -> tuple[dict[str, Any], list[str]]:
         if spec.get("retired"):
             values[spec["id"]] = [] if spec["type"] == "checkboxes" else None
     for spec in flat:
+        if spec["id"] in older and values.get(older[spec["id"]]["id"]):
+            # A request filed before this field meets its requirement with the field it replaced.
+            continue
         for other, value in (spec.get("required_when") or {}).items():
-            if values.get(other) == value and not values.get(spec["id"]):
+            if values.get(other) in _when(value) and not values.get(spec["id"]):
                 problems.append(f"{spec['label']}: required when {by_id[other]['label']} is "
-                                f"\"{_option_for(by_id[other], value)}\". {spec.get('expect') or spec['description']}")
+                                f"\"{_option_for(by_id[other], values[other])}\". {spec.get('expect') or spec['description']}")
     return values, problems
 
 
@@ -389,9 +399,11 @@ def request(values: dict[str, Any], database: dbmod.Database) -> dict[str, Any]:
     Objective, and a goal plans with its GOAL_OBJECTIVES entry.
     ``source_path`` and ``output_path`` come from the two path fields, or from the "Source:" and "Output:" lines of a
     request filed before them; ``paths`` and ``images`` are the text of the sections such a request has instead of the
-    path and image fields."""
+    path and image fields. An accuracy test (action ``accuracy``) has no goal or objective; ``benchmarks`` and
+    ``checkpoint`` are its fields, and ``plan_runs`` is what its plan runs (``{"test", "source"}``), which a run started
+    from a comment takes from the plan."""
     device = database.require("device", values["device"])
-    objective = values.get("objective") or GOAL_OBJECTIVES[values["goal"]]
+    objective = values.get("objective") or GOAL_OBJECTIVES.get(values.get("goal") or "")
     given = request_paths(values.get("paths"))
     return {
         "model": values["model"], "revision": values.get("revision"), "device": device["id"], "arch": device["arch"],
@@ -403,8 +415,9 @@ def request(values: dict[str, Any], database: dbmod.Database) -> dict[str, Any]:
         "output_path": values.get("output_path") or given.get("output"), "paths": values.get("paths"),
         "quant_image": values.get("quant_image"), "eval_image": values.get("eval_image"), "images": values.get("images"),
         "allowed": values.get("allowed_ops") or [], "upload_repo": values.get("upload_repo"), "notes": values.get("notes"),
+        "benchmarks": values.get("benchmarks") or [], "checkpoint": values.get("checkpoint"),
         "image": None, "gpus_allowed": None, "plan_tp": None, "work_dir": None, "port": None,
-        "plan_edits": [], "issue": None, "plan_id": None, "plan_hash": None,
+        "plan_edits": [], "issue": None, "plan_id": None, "plan_hash": None, "plan_runs": None,
     }
 
 
@@ -422,12 +435,83 @@ def files(req: dict[str, Any]) -> tuple[str, str, str]:
     """The run's Hub report, analysis and plan paths. A request from an issue has the issue number in each, so two issues
     for the same model never write the same file."""
     name, suffix = slug(req["model"]), _issue_suffix(req)
+    kind = "-accuracy" if req.get("action") == ACCURACY else ""
     return (f"run/hub/{name}{suffix}.json", f"run/analysis/{name}{suffix}.json",
-            f"run/plans/{name}-{req['device']}{suffix}.yml")
+            f"run/plans/{name}-{req['device']}{kind}{suffix}.yml")
+
+
+ACCURACY = "accuracy"
+
+
+def checkpoint_paths(req: dict[str, Any]) -> tuple[str, str, str | None]:
+    """(source model path, path of the checkpoint tested, HuggingFace id to download it from or None) on the GPU host, for
+    an accuracy test. With no Checkpoint to test the source model is tested; a HuggingFace checkpoint is downloaded next
+    to the source model's default place."""
+    short = req["model"].split("/")[-1]
+    source = req.get("source_path") or f"{MOUNT}/{short}"
+    checkpoint = req.get("checkpoint") or ""
+    if not checkpoint:
+        return source, source, None
+    if checkpoint.startswith("/"):
+        return source, checkpoint.rstrip("/"), None
+    repo = checkpoint.split("@", 1)[0]
+    return source, req.get("checkpoint_path") or f"{MOUNT}/{repo.split('/')[-1]}", checkpoint
+
+
+def accuracy_commands(req: dict[str, Any]) -> list[dict[str, Any]]:
+    """The commands of an accuracy test: the plan, the downloads it needs, the evaluation-only job and its record. Nothing
+    quantizes. ``plan_runs`` (from the plan) says whether the checkpoint and the source model are run; without it, as
+    before a plan exists, both downloads are listed with a note."""
+    q = shlex.quote
+    _, analysis, plan = files(req)
+    revision = f" --revision {q(req['revision'])}" if req.get("revision") else ""
+    tp_size = req.get("tp") or (len(req["gpus"].split(",")) if req.get("gpus") else None)
+    source, tested, hub = checkpoint_paths(req)
+    runs = req.get("plan_runs")
+    image = req.get("eval_image")
+    steps: list[dict[str, Any]] = []
+    if req.get("plan_hash"):
+        # A run started on a plan record: the launch check rebuilt the accuracy test plan, checked its hash and wrote it.
+        steps.append({"where": "local", "needs": None, "command": f"{CLI} plan hash {plan} --expect {req['plan_hash']}"})
+    else:
+        steps.append({"where": "local", "needs": None, "command": (
+            f"{CLI} eval plan --model {q(req['model'])}{revision} --device {req['device']}"
+            + (f" --tp {tp_size}" if tp_size else "") + (f" --gpus {q(req['gpus'])}" if req.get("gpus") else "")
+            + (f" --checkpoint {q(req['checkpoint'])}" if req.get("checkpoint") else "")
+            + f" --benchmarks {','.join(req.get('benchmarks') or ['gsm8k'])} --eval-image {q(image or '<eval image>')}"
+            + f" --out {plan}")})
+    test_runs = runs is None or runs.get("test")
+    source_runs = runs is None or runs.get("source")
+    unknown = " (only when the plan runs the source model)" if runs is None else ""
+    if req.get("source_path") is None and ((test_runs and not req.get("checkpoint")) or (source_runs and req.get("checkpoint"))):
+        steps.append({"where": "host", "needs": "download", "note": unknown if req.get("checkpoint") else "",
+                      "command": f"hf download {q(req['model'])}{revision} --local-dir {q(source)}"})
+    if hub and test_runs:
+        repo, _, rev = hub.partition("@")
+        steps.append({"where": "host", "needs": "download", "note": "",
+                      "command": f"hf download {q(repo)}" + (f" --revision {q(rev)}" if rev else "")
+                                 + f" --local-dir {q(tested)}"})
+    job = f"run/{slug(req['model'])}-{req['device']}-accuracy{_issue_suffix(req)}"
+    flags = (f" --eval-image {q(image)}" if image else "") + (f" --work-dir {q(req['work_dir'])}" if req.get("work_dir") else "")
+    steps.append({"where": "local", "needs": None, "command": f"{CLI} generate {plan} --model-path {q(source)} "
+                                                              f"--output-path {q(tested)} --job-dir {job}{flags}"})
+    gpus = f"GPUS={req['gpus']} " if req.get("gpus") else (f"GPUS_ALLOWED={q(req['gpus_allowed'])} " if req.get("gpus_allowed") else "")
+    tp = f"TP={int(req['plan_tp'])} " if req.get("plan_tp") else ""
+    port = f"PORT={int(req['port'])} " if req.get("port") else ""
+    host = ["preflight"] + (["eval"] if test_runs else []) + (["eval-source"] if source_runs and req.get("checkpoint") else [])
+    for step in host:
+        env = gpus + (tp + port if step != "preflight" else "")
+        steps.append({"where": "host", "needs": "run", "note": unknown if step == "eval-source" else "",
+                      "command": f"{env}./run.sh {step}"})
+    steps.append({"where": "local", "needs": None, "command": f"{CLI} record {job}"})
+    return steps
 
 
 def commands(req: dict[str, Any]) -> list[dict[str, Any]]:
-    """The agent's next commands for a checked request. ``needs`` names the allowed operation a step requires."""
+    """The agent's next commands for a checked request. ``needs`` names the allowed operation a step requires, and
+    ``note``, when there is one, when the step applies."""
+    if req.get("action") == ACCURACY:
+        return accuracy_commands(req)
     q = shlex.quote
     hub, analysis, plan = files(req)
     name = slug(req["model"])
