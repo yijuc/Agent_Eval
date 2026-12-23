@@ -36,16 +36,21 @@ whitelist:
   # instead, which may be any of the three.
   goals: [max_throughput, min_latency, min_gpus, fixed_tp]
   objectives: [accuracy, balanced, memory]
-  # What to do: only "Recommend a plan and wait for review" (or "... wait for my review", its wording
-  # before), the one choice the form offers. The issue asks for a plan; the owner's start comment,
-  # which names a plan record (`/run-quant plan <issue>-<n>`), is the review and runs that plan.
-  # Requests filed earlier with "Quantize with the recommended plan" or "Use a published
-  # checkpoint" wait for the approver.
-  actions: [review]
+  # What to do: "Recommend a plan and wait for review" (or "... wait for my review", its wording
+  # before) and "Test accuracy only (no quantization)", the two choices the form offers. The issue
+  # asks for a plan, a quantization plan or an accuracy test plan; the owner's start comment, which
+  # names a plan record (`/run-quant plan <issue>-<n>`), is the review and runs that plan. Requests
+  # filed earlier with "Quantize with the recommended plan" or "Use a published checkpoint" wait
+  # for the approver.
+  actions: [review, accuracy]
   # Validation: GSM8K may be ticked or not; nothing else may be ticked.
   validation: [gsm8k]
+  # Accuracy test benchmarks: these may be ticked on an accuracy test. An accuracy test takes no
+  # Deployment goal, Model output path or Quantization image, and may name a Model revision.
+  benchmarks: [gsm8k]
   # Allowed operations: these may be ticked, and Run must be (a run started from a comment
-  # quantizes, and every job step needs it); uploading and pull requests may not be ticked.
+  # quantizes or runs the accuracy test, and every job step needs it); uploading and pull
+  # requests may not be ticked.
   allowed_ops: [download, run]
   # HuggingFace repo (only if Upload is checked): empty unless Upload is ticked, and then exactly one
   # of these. Upload is never on allowed_ops, so a request that ticks it still waits for the

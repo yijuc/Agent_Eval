@@ -47,6 +47,13 @@ TEXT = {
         "go": "To run this accuracy test, an owner comments only `{start}` on this issue ({doc}). The run serves the checkpoint "
               "and scores it: no layer plan, no quantization.",
         "yaml": "Plan YAML",
+        "run": "Run this accuracy test",
+        "go_plan": "the newest plan is **{id}**. To run it, an owner comments only `{start}` on this issue, which starts while "
+                   "the plan rebuilds to its hash ({doc}).",
+        "plan_new": " This check posted plan {id} as a comment of its own.",
+        "go_no_id": "no plan id this time ({why}), so nothing can be started from this report; see {doc}.",
+        "plan_why": {"no_record": "the issue's comments were not read", "unreadable": "the issue's comments could not be read"},
+        "no_image": "not named: the request names none and its Target machine is not on the whitelist, so no baseline matches",
     },
 }
 
@@ -177,7 +184,7 @@ def rows(plan: dict, lang: str = "en") -> list[str]:
     out = [f"| {t['model']} | `{m['id']}`, revision `{m['revision']}` |",
            f"| {t['tested']} | {_tested(plan, t)} |",
            f"| {t['target']} | {t['target_row'].format(device=target['device'], arch=target['arch'], fp8=target['fp8'], tp=target['tp'])} |",
-           f"| {t['image']} | `{plan['serving']['image']}` |"]
+           f"| {t['image']} | " + (f"`{plan['serving']['image']}`" if plan["serving"]["image"] else t["no_image"]) + " |"]
     out += [f"| {bl.benchmark(r['name'])['title']} ({r['questions']} questions) | {_baseline_cell(r, source, t)} |"
             for r in plan["benchmarks"]]
     out.append(f"| {t['records']} | {t['records_baseline'] if source else t['records_result']} |")
@@ -201,8 +208,10 @@ def render(record: dict, plan: dict, lang: str = "en", doc: str = "docs/launchin
     return "\n".join(head + folded + tail) + "\n"
 
 
-def report(plan: dict, lang: str = "en") -> list[str]:
-    """The intake-check comment's lines on an accuracy test plan."""
+def report(plan: dict, lang: str = "en", plan_id: str | None = None, new: bool = False, note: str | None = None,
+           doc: str = "docs/launching-agent.md") -> list[str]:
+    """The intake-check comment's lines on an accuracy test plan: the plan, why a baseline does not match, what the run
+    does, and the start comment of ``plan_id`` (``new`` when this check posted it; ``note`` says why there is none)."""
     t = TEXT.get(lang, TEXT["en"])
     lines = ["### Accuracy test", "", "| | |", "|---|---|", *rows(plan, lang), ""]
     for r in plan["benchmarks"]:
@@ -217,4 +226,10 @@ def report(plan: dict, lang: str = "en") -> list[str]:
         lines.append(f"The run {what} with sglang on the target machine and asks each benchmark's questions, keeping every "
                      f"question's result. Nothing is quantized. `record` proposes "
                      f"{t['records_baseline'] if plan['records'] == 'baseline' else t['records_result']}.")
+        lines.append("")
+        if plan_id:
+            lines.append(f"- **{t['run']}**: " + t["go_plan"].format(id=plan_id, start=planrecord.start_comment(plan_id), doc=doc)
+                         + (t["plan_new"].format(id=plan_id) if new else ""))
+        else:
+            lines.append(f"- **{t['run']}**: " + t["go_no_id"].format(why=t["plan_why"][note or "no_record"], doc=doc))
     return lines

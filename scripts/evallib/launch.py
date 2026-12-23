@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import db as dbmod
-from . import intake, l10n, planrecord, planreport, yamlio
+from . import evalplan, intake, l10n, planrecord, planreport, yamlio
 from . import plan as planm
 from .common import REPO_ROOT, QuantError
 
@@ -42,6 +42,8 @@ REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}")
 RUN_URL_RE = re.compile(r"https://cursor\.com/agents/[A-Za-z0-9_-]+")
 PLACEHOLDERS = {"model", "device", "pipeline", "issue"}
 FREE_TEXT = ("revision", "preferences", "acceptance", "paths", "images", "notes")
+# An accuracy test pins the source model's revision in its plan, so its request may name one.
+ACCURACY_TEXT = ("revision",)
 # Every job container mounts MOUNT and shares the host's /dev/shm (docker run --ipc=host).
 SEEN_DIRS = (intake.MOUNT + "/", "/dev/shm/")
 SEEN_ROOTS = (intake.MOUNT, "/dev/shm")
@@ -237,6 +239,10 @@ def load_settings(schema: dict, root: Path = REPO_ROOT) -> dict:
     got = whitelist.get("pipelines")
     if not isinstance(got, list) or not all(v in planm.QUANTIZING for v in got):
         problems.append(f"whitelist.pipelines must list pipelines whose job quantizes: {', '.join(planm.QUANTIZING)}")
+    benchmarks = whitelist.get("benchmarks", [])
+    if not isinstance(benchmarks, list) or not all(v in intake.option_values(specs["benchmarks"]) for v in benchmarks):
+        problems.append(f"whitelist.benchmarks must list values of the {specs['benchmarks']['label']} field: "
+                        f"{', '.join(intake.option_values(specs['benchmarks']))}")
     ops = specs["allowed_ops"]
     flagged = {intake.option_values(ops)[ops["options"].index(o)] for o in ops.get("flagged_options", [])}
     if flagged & set(whitelist.get("allowed_ops") or []):
@@ -471,8 +477,9 @@ def scope(body: str, values: dict, settings: dict, schema: dict, issue: int | No
     if not model_allowed(values, wl, machine):
         listed = machine.get("models") if machine and machine.get("models") else wl["models"]
         out.append(Soft(f"{label('model')}: not on the whitelist, which has only {_listed(listed, 'and')}"))
+    accuracy = values.get("action") == intake.ACCURACY
     goal = ("objective", "objectives") if values.get("objective") else ("goal", "goals")
-    for fid, key in (("device", "devices"), goal, ("action", "actions")):
+    for fid, key in (("device", "devices"), *(() if accuracy else (goal,)), ("action", "actions")):
         if values.get(fid) not in wl[key]:
             out.append(f"{label(fid)}: {'empty' if not values.get(fid) else 'not on the whitelist'}; choose {options(fid, wl[key])}")
     if machine is None:
@@ -503,7 +510,8 @@ def scope(body: str, values: dict, settings: dict, schema: dict, issue: int | No
         if not set(values.get(fid) or []) <= set(wl[key]):
             out.append(f"{label(fid)}: only these may be ticked: {options(fid, wl[key])}")
     if "run" not in (values.get("allowed_ops") or []):
-        out.append(f"{label('allowed_ops')}: tick {options('allowed_ops', ['run'])}; a run started from a comment quantizes, "
+        what = "runs the accuracy test" if accuracy else "quantizes"
+        out.append(f"{label('allowed_ops')}: tick {options('allowed_ops', ['run'])}; a run started from a comment {what}, "
                    "and without it every job step is not allowed")
     repo, upload = values.get("upload_repo"), "upload" in (values.get("allowed_ops") or [])
     if repo and not upload:
@@ -512,9 +520,64 @@ def scope(body: str, values: dict, settings: dict, schema: dict, issue: int | No
         out.append(f"{label('upload_repo')}: {'empty' if not repo else 'not on the whitelist'}; an upload may go only to "
                    f"{'; '.join(wl['upload_repos']) or 'no repository'}")
     for fid in FREE_TEXT:
-        if values.get(fid):
+        if values.get(fid) and not (accuracy and fid in ACCURACY_TEXT):
             out.append(Soft(f"{label(fid)}: must be empty") if fid == "notes" else f"{label(fid)}: must be empty")
+    if accuracy:
+        out += accuracy_scope(values, settings, schema, machine)
     return out
+
+
+def accuracy_scope(values: dict, settings: dict, schema: dict, machine: dict | None) -> list[str]:
+    """Why the fields of an accuracy test do not fit the whitelist: the benchmarks, the checkpoint to test, and the fields
+    of a quantization, which an accuracy test has no use for."""
+    wl = settings["whitelist"]
+    label, options = _labels(schema)
+    out = []
+    allowed = wl.get("benchmarks") or []
+    if not set(values.get("benchmarks") or []) <= set(allowed):
+        out.append(f"{label('benchmarks')}: only these may be ticked: {options('benchmarks', allowed)}")
+    for fid, why in (("output_path", "writes no checkpoint; name the checkpoint to test under " + label("checkpoint")),
+                     ("quant_image", "quantizes nothing")):
+        if values.get(fid):
+            out.append(f"{label(fid)}: must be empty for an accuracy test, which {why}")
+    try:
+        test = evalplan.parse_checkpoint(values.get("checkpoint"))
+    except QuantError as exc:
+        return out + [f"{label('checkpoint')}: {exc}"]
+    if test["kind"] == "hub":
+        if planreport.DOWNLOAD not in (values.get("allowed_ops") or []):
+            out.append(f"{label('checkpoint')}: a HuggingFace checkpoint is downloaded, but "
+                       f"{options('allowed_ops', [planreport.DOWNLOAD])} is not ticked; tick it, or name a path on the machine")
+        if not model_allowed({"model": test["hf_id"]}, wl, machine):
+            listed = machine.get("models") if machine and machine.get("models") else wl["models"]
+            out.append(Soft(f"{label('checkpoint')}: not on the whitelist, which has only {_listed(listed, 'and')}"))
+    elif test["kind"] == "path" and machine is not None:
+        dirs = machine["source_dirs"] + [d for d in machine["output_dirs"] if d not in machine["source_dirs"]]
+        if not under(test["path"], dirs):
+            text = (f"{label('checkpoint')}: {values['machine']} allows only paths under {_listed(dirs)}, of letters, digits, "
+                    "'.', '_', '-' and '/'")
+            out.append(Soft(text) if under(test["path"], list(SEEN_ROOTS)) else text)
+    return out
+
+
+def accuracy_image(values: dict, settings: dict) -> str | None:
+    """The image an accuracy test serves its checkpoint with: the request's, else the first eval image of its Target
+    machine when the whitelist has that machine. Its plan, and so the baseline it is matched with, names this image."""
+    if values.get("eval_image"):
+        return values["eval_image"]
+    machine = machine_settings(values, settings)
+    return (machine or {}).get("eval_images", [None])[0]
+
+
+def accuracy_plan_scope(values: dict, settings: dict, schema: dict, plan: dict, plan_id: str | None = None) -> list[str]:
+    """Why the run of an accuracy test plan does not fit the whitelist, for what the plan decides: the TP, when the request
+    leaves it to the plan."""
+    machine = machine_settings(values, settings)
+    tp = plan["target"].get("tp")
+    if machine and tp and not values.get("tp") and not values.get("gpus") and tp > len(machine["gpus"]):
+        return [f"{_labels(schema)[0]('tp')}: empty, and the TP {int(tp)} of plan {plan_id or ''} needs more GPUs than "
+                f"{values['machine']} lets a run use ({_gpu_list(machine)}); give a smaller size"]
+    return []
 
 
 def plan_scope(values: dict, settings: dict, schema: dict, pipeline: str | None, tp: int | None,
@@ -583,6 +646,25 @@ def run_request(req: dict, settings: dict, issue: int, pipeline: str, tp: int | 
                image=req.get("quant_image") or machine["quant_images"][
                    "ptpc_convert" if pipeline == "existing" else pipeline][0],
                eval_image=req.get("eval_image") or machine["eval_images"][0],
+               gpus_allowed=None if req.get("gpus") else ",".join(str(g) for g in machine["gpus"]),
+               work_dir=machine["work_dir"].format(**fill), port=machine["port"])
+    return out
+
+
+def accuracy_run_request(req: dict, settings: dict, issue: int, plan: dict) -> dict:
+    """The request of an accuracy test with what a whitelisted run takes from intake/launch.yml and from its plan: the
+    source model's path (the machine's default when the request has none), where a HuggingFace checkpoint is downloaded
+    (next to it), the eval image and TP of the plan, what the plan runs, and the GPUs, work directory and port."""
+    machine = settings["machines"][req["machine"]]
+    fill = {"model": req["model"].split("/")[-1], "device": req["device"], "pipeline": intake.ACCURACY, "issue": int(issue)}
+    test = plan["test"]
+    out = dict(req)
+    out.update(pipeline=None, plan_tp=plan["target"]["tp"], plan_runs=dict(plan["run"]),
+               source_path=(req.get("source_path") or "").rstrip("/") or machine["source"].format(**fill),
+               checkpoint_path=machine["source"].format(**{**fill, "model": test["hf_id"].split("/")[-1]})
+               if test["kind"] == "hub" else None,
+               checkpoint_revision=test.get("revision") if test["kind"] == "hub" else None,
+               image=None, eval_image=plan["serving"]["image"],
                gpus_allowed=None if req.get("gpus") else ",".join(str(g) for g in machine["gpus"]),
                work_dir=machine["work_dir"].format(**fill), port=machine["port"])
     return out
@@ -924,6 +1006,9 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
         return result("none", [f"plan {record['id']} has changed: the database on main now makes it hash to "
                                f"{rebuilt['current_hash']}, not {record['hash']}. An owner comments {planreport.REFRESH_COMMAND} "
                                "for a new plan id and starts that one"], start, req)
+    if evalplan.is_eval(rebuilt["plan"]):
+        return _accuracy_decision(result, soft, rebuilt["plan"], record, values, req, settings, schema, here, facts, start,
+                                  skipped)
     pipeline = (rebuilt["plan"].get("pipeline") or {}).get("kind")
     late = soft(plan_scope(values, settings, schema, pipeline, rebuilt.get("tp"), record["id"], rebuilt["plan"].get("pipeline")))
     if late:
@@ -939,6 +1024,22 @@ def decide(facts: dict, owners: list[str], settings: dict, schema: dict, databas
                                "directory that exists"], start, req)
     out.update(action="quantize", revision=record["revision"], plan_id=record["id"], plan_hash=record["hash"])
     return result("start", [], start, out, rebuilt["plan"], skipped)
+
+
+def _accuracy_decision(result: Callable, soft: Callable, plan: dict, record: dict, values: dict, req: dict, settings: dict,
+                       schema: dict, here: str | dict | None, facts: dict, start: dict, skipped: list[str]) -> dict:
+    """The rest of ``decide`` for an accuracy test plan, which the launch check has rebuilt to its recorded hash."""
+    if evalplan.nothing_to_run(plan):
+        return result("none", [f"plan {record['id']} has nothing to run: the database has the source model's baseline for "
+                               "every benchmark it names, with the fingerprint the run would have"], start, req)
+    late = soft(accuracy_plan_scope(values, settings, schema, plan, record["id"]))
+    if late:
+        return result("wait", late + _elsewhere_reason(values, here, settings, schema), start, req)
+    if here is not None and _here(here, settings)[0] != req.get("machine"):
+        return result("none", [elsewhere(req.get("machine"), here, settings)], start, req)
+    out = accuracy_run_request(req, settings, facts["number"], plan)
+    out.update(action=intake.ACCURACY, revision=record["revision"], plan_id=record["id"], plan_hash=record["hash"])
+    return result("start", [], start, out, plan, skipped)
 
 
 def _checked_start(start: str | tuple[str, ...]) -> tuple[str, ...]:
@@ -990,6 +1091,17 @@ def _gpus(req: dict) -> str:
     return "idle GPUs among " + ", ".join((req.get("gpus_allowed") or "").split(","))
 
 
+def _tested(req: dict) -> str:
+    return req.get("checkpoint") or f"{req['model']} (the source model)"
+
+
+def _source_run(req: dict) -> str:
+    runs = req.get("plan_runs") or {}
+    if not req.get("checkpoint"):
+        return "this test is its baseline run"
+    return "once, no baseline matched" if runs.get("source") else "no, its baseline is in the database"
+
+
 def _tp(req: dict) -> str:
     return f", TP {int(req['plan_tp'])}" if req.get("plan_tp") else ""
 
@@ -1026,6 +1138,14 @@ def render(decision: dict, settings: dict, run_url: str = "") -> str:
                       f"The request fits the launch whitelist in {intake.LAUNCH_PATH}, so this run started on the start "
                       f"comment by {start['author']} without further approval.", ""]
         # Off the model list, the model is the request's own text, which may hold the start keyword.
+        if req.get("action") == intake.ACCURACY:
+            lines += ["| | |", "|---|---|", f"| Plan | {req['plan_id']} (hash {req['plan_hash']}) |",
+                      f"| Model | {neutralize(req['model'])} |", f"| Machine | {req['machine']}, {_gpus(req)}{_tp(req)} |",
+                      f"| Accuracy test | {neutralize(_tested(req))}; {', '.join(req.get('benchmarks') or [])} |",
+                      f"| Source model run | {_source_run(req)} |", "",
+                      "Progress and results follow as comments from this run. Edits to the issue from now on do not change "
+                      f"it; to stop it, {approver} says so in the conversation of this run{where}."]
+            return guard("\n".join(lines) + "\n", answer=True)
         lines += ["| | |", "|---|---|", f"| Plan | {req['plan_id']} (hash {req['plan_hash']}) |", f"| Model | {neutralize(req['model'])} |",
                   f"| Machine | {req['machine']}, {_gpus(req)}{_tp(req)} |",
                   f"| Pipeline | {req['pipeline']} |", f"| GSM8K | {'yes' if 'gsm8k' in req['validation'] else 'no'} |",
@@ -1046,6 +1166,13 @@ def summary(decision: dict, settings: dict) -> list[str]:
         return ([f"Waiting for {settings['approver']}: {what}:"] + [f"  - {r}" for r in decision["reasons"]]
                 + ["Run nothing for this request: no download, no job, no GPU, no other machine."])
     req = decision["request"]
+    if req.get("action") == intake.ACCURACY:
+        line = (f"Start: plan {req['plan_id']} (hash {req['plan_hash']}), accuracy test of {_tested(req)} on {req['machine']} "
+                f"{_gpus(req)}{_tp(req)}, benchmarks {', '.join(req.get('benchmarks') or [])}, source model run: "
+                f"{_source_run(req)}; no quantization; start comment {start['id']} by {start['author']}")
+        if decision.get("skipped"):
+            return [f"{line}, a force start; whitelist skipped for:"] + [f"  - {r}" for r in decision["skipped"]]
+        return [f"{line}."]
     plan_note = f", plan edits {_edits(req)}" if req.get("plan_edits") else ""
     line = (f"Start: plan {req['plan_id']} (hash {req['plan_hash']}), {req['model']} on {req['machine']} {_gpus(req)}{_tp(req)}, "
             f"pipeline {req['pipeline']}, GSM8K {'yes' if 'gsm8k' in req['validation'] else 'no'}{plan_note}; "

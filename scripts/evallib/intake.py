@@ -295,6 +295,24 @@ def sections(body: str) -> tuple[dict[str, str], list[str]]:
     return {k: "\n".join(v) for k, v in found.items()}, repeated
 
 
+def _conditions(found: dict[str, str], flat: list[dict], markers: set) -> dict[str, Any]:
+    """The values of the dropdowns that a required_when names, read ahead of the other fields."""
+    named = {other for spec in flat for other in (spec.get("required_when") or {})}
+    out: dict[str, Any] = {}
+    for spec in flat:
+        heading = _heading(spec, found) if spec["id"] in named else None
+        if heading is not None:
+            text = _COMMENT_RE.sub("", found[heading]).strip()
+            out[spec["id"]] = None if text.casefold() in markers else dict(_choices(spec)).get(text)
+    return out
+
+
+def _needed(spec: dict, conditions: dict[str, Any]) -> bool:
+    """Whether a field is required: always, or by a required_when that the request meets."""
+    return bool(spec.get("required")) or any(conditions.get(other) in _when(value)
+                                             for other, value in (spec.get("required_when") or {}).items())
+
+
 def check(body: str, schema: dict) -> tuple[dict[str, Any], list[str]]:
     """The value of every field, and what the reporter has to fix. Issue text is data: nothing here runs it."""
     markers = {m.casefold() for m in schema["checker"]["empty_markers"]}
@@ -302,6 +320,7 @@ def check(body: str, schema: dict) -> tuple[dict[str, Any], list[str]]:
     flat = fields(schema)
     by_id = {f["id"]: f for f in flat}
     older = {newer: f for f in flat for newer in _replaces(f)}
+    conditions = _conditions(found, flat, markers)
     values: dict[str, Any] = {}
     problems = [f"### {label} appears more than once; keep one" for label in repeated]
     for spec in flat:
@@ -312,7 +331,7 @@ def check(body: str, schema: dict) -> tuple[dict[str, Any], list[str]]:
         newer = [by_id[i] for i in _replaces(spec)]
         if newer:
             # A request filed before the newer fields meets their requirement with this section.
-            required = any(n.get("required") for n in newer) and not any(_heading(n, found) for n in newer) \
+            required = any(_needed(n, conditions) for n in newer) and not any(_heading(n, found) for n in newer) \
                 and heading is not None
         elif spec["id"] in older and _heading(older[spec["id"]], found):
             required = False
@@ -369,8 +388,8 @@ def check(body: str, schema: dict) -> tuple[dict[str, Any], list[str]]:
         if spec.get("retired"):
             values[spec["id"]] = [] if spec["type"] == "checkboxes" else None
     for spec in flat:
-        if spec["id"] in older and values.get(older[spec["id"]]["id"]):
-            # A request filed before this field meets its requirement with the field it replaced.
+        if spec["id"] in older and _heading(older[spec["id"]], found):
+            # A request filed before this field meets its requirement with the section of the field it replaced.
             continue
         for other, value in (spec.get("required_when") or {}).items():
             if values.get(other) in _when(value) and not values.get(spec["id"]):
@@ -478,16 +497,17 @@ def accuracy_commands(req: dict[str, Any]) -> list[dict[str, Any]]:
             f"{CLI} eval plan --model {q(req['model'])}{revision} --device {req['device']}"
             + (f" --tp {tp_size}" if tp_size else "") + (f" --gpus {q(req['gpus'])}" if req.get("gpus") else "")
             + (f" --checkpoint {q(req['checkpoint'])}" if req.get("checkpoint") else "")
-            + f" --benchmarks {','.join(req.get('benchmarks') or ['gsm8k'])} --eval-image {q(image or '<eval image>')}"
-            + f" --out {plan}")})
+            + f" --benchmarks {','.join(req.get('benchmarks') or ['gsm8k'])}"
+            + (f" --eval-image {q(image)}" if image else "") + f" --out {plan}")})
     test_runs = runs is None or runs.get("test")
     source_runs = runs is None or runs.get("source")
-    unknown = " (only when the plan runs the source model)" if runs is None else ""
-    if req.get("source_path") is None and ((test_runs and not req.get("checkpoint")) or (source_runs and req.get("checkpoint"))):
+    unknown = "only when the plan runs the source model" if runs is None else ""
+    if (test_runs and not req.get("checkpoint")) or (source_runs and req.get("checkpoint")):
         steps.append({"where": "host", "needs": "download", "note": unknown if req.get("checkpoint") else "",
                       "command": f"hf download {q(req['model'])}{revision} --local-dir {q(source)}"})
     if hub and test_runs:
         repo, _, rev = hub.partition("@")
+        rev = req.get("checkpoint_revision") or rev
         steps.append({"where": "host", "needs": "download", "note": "",
                       "command": f"hf download {q(repo)}" + (f" --revision {q(rev)}" if rev else "")
                                  + f" --local-dir {q(tested)}"})
