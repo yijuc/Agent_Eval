@@ -22,8 +22,10 @@ import hashlib
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -126,7 +128,11 @@ def serve(model_path: str, port: int, host: str = "127.0.0.1") -> None:
                 text, finish, tokens = f" The answer is {wrong}.\n\n", "stop", 9
             self._send(200, {"text": text, "meta_info": {"finish_reason": {"type": finish}, "completion_tokens": tokens}})
 
-    ThreadingHTTPServer((host, port), Handler).serve_forever()
+    class Server(ThreadingHTTPServer):
+        # The client opens up to --parallel connections at once; the default backlog of 5 drops the rest for a second.
+        request_queue_size = 512
+
+    Server((host, port), Handler).serve_forever()
 
 
 def _flag(args: list[str], name: str) -> str:
@@ -175,11 +181,22 @@ def docker_main(args: list[str], state: str) -> int:
                                          "--port", _flag(command, "--port")], stdout=out, stderr=subprocess.STDOUT,
                                         start_new_session=True, cwd=str(HERE.parent.parent))
             (state_dir / f"{name}.pid").write_text(str(proc.pid))
+            _wait_for(int(_flag(command, "--port")))
             print(f"{proc.pid:064x}")
             return 0
         if command:
             os.execvp(command[0], command)
     return 1
+
+
+def _wait_for(port: int, seconds: float = 10.0) -> None:
+    """Until the server listens, so the job's first health check passes and it does not sleep."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        with socket.socket() as probe:
+            if probe.connect_ex(("127.0.0.1", port)) == 0:
+                return
+        time.sleep(0.05)
 
 
 def _alive(pid: int) -> bool:

@@ -92,7 +92,8 @@ def lines(found: dict, job_dir: Path) -> list[str]:
         return out + [f"no {title} results in {job_dir}/{job.get('results_dir') or 'results'}: run ./run.sh eval on the GPU "
                       "host and bring results/ back"]
     summary = bl.summary(test["rows"])
-    out.append(f"{title} run of the {label(job)}: accuracy {summary['accuracy']:.4f} ({summary['correct']}/{summary['n']}, "
+    what = "checkpoint" if job.get("kind") == "eval" else "quantized checkpoint"
+    out.append(f"{title} run of the {what}: accuracy {summary['accuracy']:.4f} ({summary['correct']}/{summary['n']}, "
                f"{summary['truncated']} truncated), measured on {target.get('device') or target['arch']}, "
                f"image {_image(job, test)}, sglang {_sglang(test)}")
     fp = found["fingerprint"]
