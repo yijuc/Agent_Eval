@@ -1,0 +1,18 @@
+# Who may start a run from an issue. `launch check` reads this file; see docs/launching-agent.md.
+#
+# Entries are GitHub logins, compared without regard to case. yijuc is the GitHub login of
+# Yi-Jun Chen (yijuchen on hjbog1).
+#
+# owners: a start comment from one of these starts a run of a request that fits intake/launch.yml,
+#   and makes one outside it wait for the approver named there. A start comment from anyone else,
+#   and from any bot such as github-actions[bot], starts nothing.
+# trusted_reporters: people whose requests would start without an owner's start comment. Nothing
+#   implements that, so this list must stay empty; `launch check` refuses to run otherwise.
+#
+# Whoever can change this file on main decides who may start a run. Change it only in a reviewed
+# commit.
+
+owners:
+  - yijuc
+
+trusted_reporters: []

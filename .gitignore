@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+/run/
+/.venv
+/.aq-machine
+/.aq-hosts.yml
+.cursor/plans/
