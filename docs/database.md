@@ -15,9 +15,10 @@ reference between records, and runs in CI.
 | `kernel` | `db/kernels/<id>.yml` | The kernel path for one (arch, op, scheme): library, entry points, `upstream`, `fork`, `open_pr` or `unsupported`, when it is selected, tuned tables |
 | `model` | `db/models/<id>.yml` | A model architecture: layer groups with patterns and parameter counts, source format, special ops, and the server flags known to work per device and TP size (`serving`) |
 | `result` | `db/results/<id>.yml` | A quantized checkpoint on one architecture: scheme per layer group, kernels used, software, accuracy and performance metrics |
+| `baseline` | `db/baselines/<id>.yml` | One benchmark run of a source model (the model as published) on one architecture, keyed by a fingerprint, with its per-item results in `<id>.items.jsonl.gz` next to it ([Accuracy baselines](#accuracy-baselines)) |
 
-Kinds stored one record per file (`kernel`, `model`, `result`) are the ones proposals change;
-the file name must equal the record id.
+Kinds stored one record per file (`kernel`, `model`, `result`, `baseline`) are the ones proposals
+change; the file name must equal the record id.
 
 ## Provenance
 
@@ -63,6 +64,120 @@ what the server picks when no flag is given. `db check` refuses those flags and 
 for the same device and TP size. A job whose model has no entry for its device and TP size gets
 a warning and only the plan's flags.
 
+## Accuracy baselines
+
+A quantized checkpoint's accuracy means little without its source model's score under the same
+conditions. A `baseline` record is one benchmark run of the source model, so each quantization
+runs only the quantized checkpoint and compares with the stored run, item by item.
+
+**Fingerprint.** A baseline is keyed by the fingerprint of its run; `key` is the first 16 hex
+digits of the sha256 of the fingerprint as canonical JSON (sorted keys). Two runs are comparable
+when their fingerprints are equal:
+
+| Part | Fields |
+|---|---|
+| `model` | `repo` (HuggingFace id) and `revision` (commit) of the source model |
+| `benchmark` | `name`, `dataset`, its pinned `revision`, `file` and `sha256`, `split`, `subset` (`first-200`: the first 200 items in file order) |
+| `eval` | `questions`, `shots`, `sampling`, `max_new_tokens`, `prompt` (the prompt or chat template mode), `stop`, and `judge` (the judge model and the sha256 of its prompt for a benchmark a model grades, such as HLE; `null` for GSM8K) |
+| `gpu` | `arch` (gfx942 or gfx950) and `fp8`, the FP8 encoding of that architecture (`e4m3fnuz` on gfx942, `e4m3fn` on gfx950, from `db/gpus.yml`) |
+| `serving` | `image` and the `sglang` version the run reported |
+
+The device (MI300X, MI308X and MI325X are all gfx942), TP size, GPU ids, client parallelism,
+server flags and latency are `metadata`: they do not change which answers greedy decoding gives
+on one architecture and image, so a baseline measured on MI308X at TP 1 serves an MI300X job at
+TP 8. The GSM8K test file is pinned to a commit of `openai/grade-school-math` and its sha256 in
+`scripts/quantlib/baseline.py` (`BENCHMARKS`) and `gpu/eval_bench.py`; a run on any other file
+records that file's sha256, and no baseline of the published file matches it.
+
+**Per-item results.** `<id>.items.jsonl.gz` holds one JSON line per item, sorted by id: `id`
+(`test-0000` is the first test question), `correct`, `score` (0 to 1) and `truncated` (stopped at
+`max_new_tokens`). It is written without a file name or time in the gzip header, so the same
+results give the same bytes; the record keeps its `sha256` and `count`, and `summary` keeps `n`,
+`correct`, `accuracy` and `truncated`. A result's accuracy metric keeps its own items the same
+way (`items`, a file `<result id>.<metric>.items.jsonl.gz` in `db/results/`) and the comparison
+with the baseline (`vs_baseline`):
+
+```yaml
+accuracy:
+  - name: gsm8k
+    value: <accuracy of the items>
+    n: 200
+    items: {file: <result id>.gsm8k.items.jsonl.gz, sha256: <sha256>, count: 200}
+    vs_baseline: {baseline: <baseline id>, key: <key>, n: 200, delta: <fraction>, se: <fraction>,
+                  source_only: <items>, quantized_only: <items>}
+```
+
+`delta` is the mean over items of (quantized score - source score), `se` the standard error of
+that mean (the sample standard deviation of the per-item differences over the square root of n),
+and `source_only` and `quantized_only` the discordant items, right in one run only. `eval
+compare` and `record` also print the 95% interval and the exact McNemar p-value of the
+discordant items.
+
+**Which baseline a run uses.** A baseline of the same fingerprint, with `serving.sglang` left out
+before the run gives it: confirmed before trial, then the newest measured, then by id; a
+superseded baseline is never used. Nothing reads the network or the clock, so the same database
+gives the same answer and the plan hash stays reproducible. When none matches, the tools name the
+closest baseline (fewest differing fields) and each field that differs, such as
+`eval.shots: baseline 5, this run 8`.
+
+**Flow.** `generate` looks the baseline up for the job's GSM8K settings, architecture and eval
+image. When one matches, the job's `eval-source` step is skipped (`SOURCE_EVAL=0` in `env.sh`)
+and the README names the baseline. When none matches, `eval-source` serves the source model once
+at `MODEL_PATH`, with the model record's server flags for its own TP (`SOURCE_TP`, the smallest
+that holds its weights) and without the plan's KV cache flag, writing `results/source/`. After the
+run:
+
+```bash
+python3 scripts/quant_cli.py eval compare run/<job>        # paired delta ± SE, or why no baseline matches
+python3 scripts/quant_cli.py record run/<job>              # proposal: the result, and a baseline of results/source
+python3 scripts/quant_cli.py db baselines [--model <HF id>] [--benchmark gsm8k] [--arch gfx942]
+python3 scripts/quant_cli.py db show baseline <id>
+```
+
+`eval compare` reads the run's own `gsm8k-summary.json`, so a changed setting (for example
+`NUM_SHOTS` edited in `env.sh`) shows up as a differing field and the command asks for a source
+run with the same settings (`SOURCE_EVAL=1 ./run.sh eval-source`). `record` proposes the source
+run as a `trial` baseline with its items file, and the result with `items` and `vs_baseline`; a
+source run whose fingerprint differs from the checkpoint run's is an open problem, not a
+comparison. An accuracy test of a source model ([docs/launching-agent.md](launching-agent.md#accuracy-tests))
+proposes its baseline the same way. A person confirms a baseline with an `update` proposal
+(`status: confirmed`), and a second baseline of the same fingerprint needs the first one
+`superseded` (`superseded_by`).
+
+**What `db check` holds them to.** The key is the fingerprint's; `gpu.arch` is the record's arch
+and `gpu.fp8` that arch's encoding; the device in `metadata` is of that arch; the items file is
+next to the record with the recorded name, sha256 and count, and `summary` is what it gives; two
+baselines that are not superseded have different keys; and every items file in `db/baselines/`
+or `db/results/` is named by a record. For a result metric, `value` is the accuracy of its items,
+and `vs_baseline` names a baseline of that benchmark with its key and is what the two items files
+give.
+
+**Adding a benchmark.** MMMU-Pro and HLE each need an entry in `benchmarks` of
+[db/schema.yml](../db/schema.yml) and in `BENCHMARKS` (dataset pin, eval settings, questions),
+a runner in `gpu/eval_bench.py` that writes the same items and summary files, and an option of
+the request form's "Accuracy test benchmarks" field (`intake/schema.yml`, then
+`intake generate`). HLE sets `judge` to the judge model and the sha256 of its prompt, which then
+join the fingerprint.
+
+**Questions of the results-database design this settles.** The design draft
+(`docs/results-db-design-zh.md` in the Project store) left these open; baselines take these
+answers:
+
+- Storage (its question 1): YAML under `db/`, through proposals, like every other kind.
+- Stored pointer or query (question 2): which baseline a run uses is computed at query time from
+  the fingerprint, as the design does for kernels; no pointer record is kept.
+- The relative accuracy limit (question 5): not decided. `vs_baseline` records the paired delta
+  and its standard error, the basis such a limit needs; nothing passes or fails on it yet.
+- Trial records (question 7): a trial baseline can be compared with, as the only one there is at
+  first; a confirmed one of the same fingerprint is used first.
+- Configurations (question 8): TP size, device and parallelism are metadata. A baseline measured
+  at one TP serves every TP on the same architecture and image.
+- Raw logs (question 12): the per-item results are evidence a comparison needs, so they are
+  committed next to the record, compressed (under 1 KB for 200 items, about 4 KB for all 1319
+  GSM8K test questions); server logs stay in the job directory.
+- Older versions (question 13): the image and sglang version are in the fingerprint, so a baseline
+  stays valid for its own image; a job on a newer image finds no match and runs the source once.
+
 ## Changing the database
 
 Edit records by hand in a pull request, or let a tool write a proposal:
@@ -78,6 +193,11 @@ A proposal lists changes (`add` a record, `update` fields of a record, `supersed
 another). `apply` replays them on a scratch copy of `db/` and refuses when the result fails
 `db check` or when the proposal still lists open problems; only then, and only with
 `--confirm` and `--by`, does it write the files and mark the proposal applied.
+
+An added record may bring files of its own, such as the per-item results of a baseline. Its
+change lists them under `files` (names that start with the record id and a dot), the proposal
+keeps them in `db/proposals/<proposal id>.files/`, and `apply` copies them next to the record.
+A proposal whose listed files are missing does not apply.
 
 ## Trial results
 

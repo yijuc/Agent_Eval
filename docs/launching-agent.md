@@ -253,16 +253,18 @@ request's Target machine, with its settings under `machines` in that file:
 | Assign GPU indices to use | Empty, or some of the GPUs the machine allows (`gpus`: 4, 5, 6 and 7 on hjbog1, whose GPUs 0-3 belong to another project; 0 to 7 on hjbog2). Empty lets every step pick idle GPUs among those. A request filed before the field was renamed has GPUs to use instead |
 | Pipeline | Not a field of the form: the run takes the pipeline of the plan the start comment names, which must be one of `whitelist.pipelines` (`ptpc_convert`, `quark_file2file`, `quark_ptq`). A request filed while the form had the field may keep its section, empty or with any of its choices; the choice is ignored |
 | Validation | GSM8K ticked or not; nothing else ticked |
-| What to do | Recommend a plan and wait for review, the only choice of the form (or "... wait for my review", its wording before); the start comment runs the plan it names |
-| Deployment goal | Any of the four. A request filed before the field has an Objective instead, which may be any of the three |
-| Allowed operations | Run ticked, since the run quantizes and every job step needs it; Download ticked or not, but ticked for a plan that downloads a published checkpoint (`existing`); Upload and the pull request not ticked |
+| What to do | Recommend a plan and wait for review (or "... wait for my review", its wording before), or Test accuracy only (no quantization) ([Accuracy tests](#accuracy-tests)); the start comment runs the plan it names |
+| Deployment goal | Any of the four. A request filed before the field has an Objective instead, which may be any of the three. An accuracy test has none |
+| Accuracy test benchmarks | For an accuracy test, some of `whitelist.benchmarks` (`gsm8k`) and at least one |
+| Checkpoint to test | For an accuracy test: empty to test the source model, a path under one of the machine's `source_dirs` or `output_dirs`, or a HuggingFace id (`owner/name`, optionally `@revision`) that the model list allows, with Download ticked |
+| Allowed operations | Run ticked, since the run quantizes or runs the accuracy test and every job step needs it; Download ticked or not, but ticked for a plan that downloads a published checkpoint (`existing`) or a HuggingFace checkpoint to test; Upload and the pull request not ticked |
 | HuggingFace repo (only if Upload is checked) | Empty. Filled while Upload is not ticked, it is a reason to wait. With Upload ticked, which waits anyway, anything but `ginsongsong/DeepSeek-V4.1-Flash-FP4PTPC` (`whitelist.upload_repos`, matched exactly) is another reason. An upload still needs yijuchen's confirmation in the conversation of the run |
 | Tensor parallel size | Empty, or the number of GPUs listed; with none listed, at most the number the machine allows. Empty with no GPUs listed, the run uses the TP of the plan report, which must not need more GPUs than the machine allows |
-| Model source path, Model output path | Empty for the machine's default, or a path under one of its `source_dirs` or `output_dirs`, of letters, digits, `.`, `_`, `-` and `/` with no `.` or `..` part |
-| Quantization image | Empty for the machine's default for the pipeline of the plan, or one of its `quant_images` for that pipeline |
+| Model source path, Model output path | Empty for the machine's default, or a path under one of its `source_dirs` or `output_dirs`, of letters, digits, `.`, `_`, `-` and `/` with no `.` or `..` part. An accuracy test writes no checkpoint, so its Model output path is empty |
+| Quantization image | Empty for the machine's default for the pipeline of the plan, or one of its `quant_images` for that pipeline. Empty for an accuracy test |
 | GSM8K / eval image | Empty for the machine's default, or one of its `eval_images` |
 | Plan edits | None, or `/quant-plan` comments of an owner for the layers and schemes under `whitelist.plan_edits` (`moe`, `shared_expert`, `attention`, `dense_mlp`; `keep` and `fp8_ptpc`) |
-| Model revision, Scheme preferences, Acceptance criteria, Constraints and notes | Empty. A request filed before the path and image fields has Paths on the target machine and Container images instead, which must be empty too |
+| Model revision, Scheme preferences, Acceptance criteria, Constraints and notes | Empty. An accuracy test may name a Model revision, which its plan pins. A request filed before the path and image fields has Paths on the target machine and Container images instead, which must be empty too |
 
 Besides that, the body holds nothing but the form's sections: no text above the first `###`
 heading, no `###` section the form does not have, no line in a checkbox section that is not one of
@@ -477,7 +479,8 @@ When the request lists no GPUs, `GPUS_ALLOWED=<the machine's gpus>` takes the pl
 `GPUS=<gpus>`, and each step picks idle GPUs among those. `TP` is the TP of the plan report; a job serves with TP 8 when its
 plan records none, which is the case when the request gives neither a TP nor GPUs. The
 eval asks the first 200 GSM8K test questions (gsm8k-200). `generate` fixes that count in the job's
-`env.sh`, so neither the request nor a comment changes it.
+`env.sh`, so neither the request nor a comment changes it. An accuracy test runs the commands of
+[Accuracy tests](#accuracy-tests) instead.
 
 A run starts only on the request's Target machine, which the check finds from the host name. On
 another machine, or on one whose host name `intake/launch.yml` does not list, a request that fits
@@ -528,6 +531,68 @@ has it and the agent can write in it, and otherwise the one the agent was starte
 stays after the run with the job, its results and the proposal. The run's files have the issue number in their names
 (`run/analysis/<model>-issue<N>.json`, `run/plans/<model>-<device>-issue<N>.yml`,
 `run/<model>-<device>-issue<N>/`), so runs for two issues never write the same file.
+
+## Accuracy tests
+
+A request whose What to do is "Test accuracy only (no quantization)" scores a checkpoint on
+benchmarks and quantizes nothing. It names the model (the source model, with Model revision if it
+wants a fixed one), the Target GPU and Target machine, the benchmarks under "Accuracy test
+benchmarks" (GSM8K: the first 200 test questions, 5 shots), and optionally "Checkpoint to test":
+
+- empty: the source model as published is tested, and the run records its accuracy baseline;
+- a path on the target machine, such as `/mnt/md0/yijuchen/models/Qwen3-0.6B-PTPC`: a checkpoint
+  already made from the model, for example a PTPC checkpoint, served from there;
+- a HuggingFace id, `owner/name` or `owner/name@revision`: downloaded next to the source model
+  (Download ticked) and served from there.
+
+It takes no Deployment goal, Model output path or Quantization image. It starts like a
+quantization request: the `intake-check` workflow posts an accuracy test plan as a plan comment
+("Accuracy test plan 7-1") with the same marker, an owner comments `/run-quant plan 7-1`, and the
+Automation's run passes the same launch check (owners, the whitelist, the machine, the plan hash)
+before it runs anything. The plan holds the source model's revision, the checkpoint (a Hub
+checkpoint's revision as a commit), the architecture and FP8 encoding, the TP (the request's,
+else the number of GPUs it lists, else the smallest that holds the source model), the eval image
+(the request's, else the machine's), and for each benchmark the stored baseline its run will be
+compared with ([docs/database.md](database.md#accuracy-baselines)), or the closest one and the
+fields where it differs. Its hash covers all of that, so a baseline applied to the database after
+the plan comment changes the plan, and the launch check answers that the plan has changed.
+
+What it runs follows from the plan:
+
+| Checkpoint to test | Baseline of the source model in the database | Runs | `record` proposes |
+|---|---|---|---|
+| Empty (the source model) | None matches | `eval` of the source model | its baseline |
+| Empty | One matches | nothing: the launch check answers "Not started", the plan has nothing to run | nothing |
+| A path or a HuggingFace id | One matches | `eval` of the checkpoint | a result paired with that baseline (`vs_baseline`) |
+| A path or a HuggingFace id | None matches | `eval` of the checkpoint, then `eval-source` of the source model with the same settings | the source model's baseline, and the result paired with it |
+
+The launch check prints these commands, and nothing quantizes:
+
+```text
+[local] python3 scripts/quant_cli.py plan hash run/plans/<model>-<device>-accuracy-issue<N>.yml --expect <hash>
+[host, needs download] hf download <model> --revision <revision> --local-dir <source path>   # when the source model runs
+[host, needs download] hf download <checkpoint> --revision <commit> --local-dir <path>     # a HuggingFace checkpoint
+[local] python3 scripts/quant_cli.py generate <plan> --model-path <source path> --output-path <checkpoint path> --job-dir run/<model>-<device>-accuracy-issue<N> --eval-image <image> --work-dir <dir>
+[host, needs run] GPUS_ALLOWED=<gpus> ./run.sh preflight
+[host, needs run] GPUS_ALLOWED=<gpus> TP=<tp> PORT=31000 ./run.sh eval
+[host, needs run] GPUS_ALLOWED=<gpus> TP=<tp> PORT=31000 ./run.sh eval-source                # when the source model runs
+[local] python3 scripts/quant_cli.py record run/<model>-<device>-accuracy-issue<N>
+```
+
+`generate` of an accuracy test plan writes a job whose steps are `preflight`, `eval` and, when the
+source model runs, `eval-source`; it has no `quantize`, `check` or `compare` step. `preflight` checks
+that the checkpoint has a `config.json`, and the source model too when it runs. A checkpoint made
+by this repository's own pipeline, a `ptpc_convert` job for example, is better recorded by that
+job's `record`; an accuracy test records a checkpoint made elsewhere as a trial result with
+pipeline `existing`, whose schemes `record` lists as an open problem for a person to fill in.
+
+To make the plan without an issue, for a person or an agent at a terminal:
+
+```bash
+python3 scripts/quant_cli.py eval plan --model Qwen/Qwen3-0.6B --device mi308x \
+  --checkpoint /mnt/md0/yijuchen/models/Qwen3-0.6B-PTPC --benchmarks gsm8k \
+  --eval-image <image> --out run/plans/qwen3-0.6b-mi308x-accuracy.yml
+```
 
 ## Comments from a run
 
