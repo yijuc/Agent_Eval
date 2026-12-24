@@ -1,0 +1,48 @@
+# The short issue form for human-filed accuracy requests, and the layout of the `aeval-request` block Agent_Quant appends
+# to the issues it files. `scripts/eval_cli.py intake generate` writes the form (.github/ISSUE_TEMPLATE/eval.yml) and the
+# block template (intake/templates/aeval-request.md) from this file, intake/defaults.yml and infra/hosts.yml; CI fails
+# when a generated file is out of date. Every other value of a request comes from intake/defaults.yml.
+form:
+  file: .github/ISSUE_TEMPLATE/eval.yml
+  name: Accuracy evaluation
+  description: Score a model or a checkpoint on an accuracy benchmark on one of our machines.
+  title: "[eval] "
+  labels: [eval]
+  intro: >-
+    Four answers are enough; the TP size, the number of questions, the shots and the image come from intake/defaults.yml.
+    The check posts an evaluation plan as a comment, and an owner starts it there.
+
+fields:
+  - id: model
+    label: Model
+    type: input
+    required: true
+    description: The HuggingFace id of the source model, owner/name.
+    placeholder: Qwen/Qwen3-0.6B
+    pattern: '[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*'
+  - id: checkpoint
+    label: Checkpoint
+    type: input
+    required: false
+    description: >-
+      The checkpoint to score: an owner/name[@revision] on the Hub, or an absolute path on the target machine. Empty
+      scores the source model itself.
+  - id: machine
+    label: Target machine
+    type: dropdown
+    required: true
+    description: The machine that runs the evaluation (SSH alias of infra/hosts.yml; only machines with run settings are offered).
+    options_from: hosts_with_run_settings
+  - id: benchmarks
+    label: Benchmark
+    type: dropdown
+    required: true
+    description: The benchmark to score.
+    options_from: benchmarks
+
+# The block of an Agent_Quant request (docs/launching-agent.md, "Requests from Agent_Quant"). Its fields are checked by
+# scripts/evallib/intake.py (check_block); this list only documents them in the generated template.
+block:
+  file: intake/templates/aeval-request.md
+  fence: aeval-request
+  version: 1

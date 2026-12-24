@@ -1,171 +1,38 @@
-# The launch whitelist: what an owner's start comment may run without further approval, and how
-# such a run is set up; and the test machines, with the jump host that reaches them. `launch check`
-# and `launch machines` read this file; see docs/launching-agent.md.
+# The launch whitelist: which requests start without an approver. `launch check` reads this file; see
+# docs/launching-agent.md.
 #
-# A request fits the whitelist when every field under whitelist has one of the listed values, the
-# GPU, path and image fields are empty or allowed by the target machine's settings under machines,
-# and these fields are empty: Model revision, Scheme preferences, Acceptance criteria and
-# Constraints and notes (and Paths on the target machine and Container images in a request filed
-# before the path and image fields). The body may hold nothing but the form's sections, and the
-# start comment nothing but the start keyword and the plan it names.
-# A request that does not fit waits for the approver: the agent says so on the issue and runs
-# nothing. An owner's force start (`/run-quant-force plan <issue>-<n>`) skips only the soft items:
-# the model lists, source_dirs and output_dirs (for a plain path under /mnt/md0 or /dev/shm), the
-# pipeline and image lists, Constraints and notes, and plan_edits (docs/launching-agent.md).
+# A run starts by itself only for a request from Agent_Quant (an `aeval-request` block) whose plan hash matches the plan
+# comment on the Quant issue and that an owner of this repository's intake/owners.yml already started there (a start
+# comment `/run-quant plan <issue>-<n>` after that plan comment), and that fits everything below. Every other request,
+# a human-filed issue included, waits for the approver: an owner comments `/run-eval plan <issue>-<n>` on the issue.
 #
-# Whoever can change this file on main decides what runs unattended on these machines. Change it
-# only in a reviewed commit.
+# Whoever can change this file on main decides what runs unattended on the machines of infra/hosts.yml. Change it only in
+# a reviewed commit.
 
 # Named in the comment that says a request waits for approval (GitHub login yijuc).
 approver: yijuchen
 
 whitelist:
-  # Model: HuggingFace ids, matched exactly.
+  # Model: HuggingFace ids, matched exactly; a machine's own `models` in infra/hosts.yml adds patterns.
   models:
+    - Qwen/Qwen3-0.6B
     - Qwen/Qwen3-0.6B-FP8
     - deepseek-ai/DeepSeek-V4.1-Flash-1017
-  # Target GPU: MI308X is gfx942.
-  devices: [mi308x]
-  # Target machine: SSH aliases; each needs an entry with run settings under machines below. node1 to
-  # node3 and mi355m1405 are listed there too, but not here, so no start comment runs on them.
+  # Target machines that may run unattended; each needs run settings in infra/hosts.yml. node1 to node3 and mi355m1405 are
+  # machines there but have no run settings.
   machines: [hjbog1, hjbog2]
-  # Pipeline: the run takes the pipeline of the plan its start comment names, which must be one of
-  # these. The request does not choose it; the form has no Pipeline field.
-  pipelines: [ptpc_convert, quark_file2file, quark_ptq]
-  # Deployment goal: any of the four. A request filed before the form had it has an Objective
-  # instead, which may be any of the three.
-  goals: [max_throughput, min_latency, min_gpus, fixed_tp]
-  objectives: [accuracy, balanced, memory]
-  # What to do: "Recommend a plan and wait for review" (or "... wait for my review", its wording
-  # before) and "Test accuracy only (no quantization)", the two choices the form offers. The issue
-  # asks for a plan, a quantization plan or an accuracy test plan; the owner's start comment, which
-  # names a plan record (`/run-quant plan <issue>-<n>`), is the review and runs that plan. Requests
-  # filed earlier with "Quantize with the recommended plan" or "Use a published checkpoint" wait
-  # for the approver.
-  actions: [review, accuracy]
-  # Validation: GSM8K may be ticked or not; nothing else may be ticked.
-  validation: [gsm8k]
-  # Accuracy test benchmarks: these may be ticked on an accuracy test. An accuracy test takes no
-  # Deployment goal, Model output path or Quantization image, and may name a Model revision.
   benchmarks: [gsm8k]
-  # Allowed operations: these may be ticked, and Run must be (a run started from a comment
-  # quantizes or runs the accuracy test, and every job step needs it); uploading and pull
-  # requests may not be ticked.
-  allowed_ops: [download, run]
-  # HuggingFace repo (only if Upload is checked): empty unless Upload is ticked, and then exactly one
-  # of these. Upload is never on allowed_ops, so a request that ticks it still waits for the
-  # approver, who confirms the upload in the conversation of the run.
-  upload_repos: [ginsongsong/DeepSeek-V4.1-Flash-FP4PTPC]
-  # Plan edits: an owner's `/quant-plan <layer>=<scheme>` comment (see docs/launching-agent.md) may change
-  # these layer types to these schemes without approval, when the database and rules also allow
-  # the scheme for that layer on the target architecture. Any other edit makes the request wait.
-  plan_edits:
-    layers: [moe, shared_expert, attention, dense_mlp]
-    schemes: [keep, fp8_ptpc]
+  # The most questions an unattended run may ask (GSM8K has 1319).
+  max_questions: 1319
 
-# How people and agents reach the machines below: the jump host logs in to each of them with ssh, its
-# key and no password, as `launch machines` prints it. The jump host is a Cursor self-hosted worker (My
-# Machines) without an AMD GPU and is no test machine: run only ssh there, one agent at a time, and keep
-# no file there (no checkout, job, log or result), so no job, inference or benchmark runs on it. Its
-# worker serves no repository, so the Automation never sends a run there: the Automation's runs go to
-# the worker on hjbog2 and never use ssh (docs/launching-agent.md).
-#   alias          The jump host's name; it is not one of the machines.
-#   worker         Its Cursor worker id: the first 8 hex digits, or the whole id.
-#   identity_file  The private key on the jump host that every machine accepts.
-# The repository holds no machine address (AGENTS.md, hard rule 2): `launch machines` reads the
-# addresses, the jump host's too, from .aq-hosts.yml, an untracked file of the checkout with one
-# "<alias>: <address>" line per machine.
-jump_host:
-  alias: eveline_oasis
-  worker: "56da0804"
-  identity_file: "~/.ssh/id_ed25519"
+# Repositories whose requests may be started by an owner's comment there. The Quant start comment is
+# `<start> plan <issue>-<n>` and the plan comment carries the marker `<tag>`.
+quant:
+  repos: [yijuc/Agent_Quant]
+  start: /run-quant
+  plan_tag: agent-quant:plan
 
-# Every test machine by SSH alias: its GPU, how the jump host logs in and how launch check finds it. A
-# machine on whitelist.machines also has run settings: what a whitelisted run may use there, and what
-# it uses where the request leaves a field empty. A run starts only on the machine the request names,
-# which launch check finds from the host name through host_ids; the checkout's untracked .aq-machine
-# (or AQ_MACHINE) is only a cross-check.
-#   device        The machine's GPU, as a value of the Target GPU field.
-#   ssh_user      The user the jump host logs in as.
-#   host_ids      The machine's host names, the FQDN and the short name, as host ids: the first 16 hex
-#                 digits of the sha256 of the lowercased name. `launch host-id` prints them.
-# Run settings, which a machine off whitelist.machines leaves out:
-#   gpus          Assign GPU indices to use: the request lists some of these, or none, and then every
-#                 step picks idle GPUs (0% use, at most 5% memory) among these. Every step that uses
-#                 a GPU refuses one that is not idle when it starts.
-#   quant_images  Quantization image, per pipeline: the request names one of these for the plan's
-#                 pipeline, or none; empty means the first.
-#   eval_images   GSM8K / eval image: the request names one of these or none; empty means the first.
-#   source_dirs, output_dirs
-#                 Model source path, Model output path: a path the request gives must lie under one
-#                 of these, all under /mnt/md0 or /dev/shm, the directories the job's containers
-#                 see.
-#   source, output
-#                 The paths a run uses when the request leaves them empty. {model} is the part of the
-#                 model id after the slash; {device}, {pipeline} and {issue} are the request's
-#                 device, the plan's pipeline and the issue number.
-#   work_dir      Scratch files and JIT caches of the job.
-#   port          The GSM8K server's port; eval refuses it when something already listens there.
-machines:
-  hjbog1:
-    device: mi308x
-    ssh_user: yijuchen
-    host_ids: ["a708b5e7136c37cf", "7a4b1d0422cb0249"]
-    # GPUs 0-3 belong to another project (the ka28-pd sglang server).
-    gpus: [4, 5, 6, 7]
-    quant_images:
-      # The converter needs torch and safetensors, which the sglang image has.
-      ptpc_convert:
-        - rocm/ali-private:ubuntu22.04_rocm10.0.0_cp310_torch2.12.0_sglang_d1b000d3_aiter_1bcbf924_20261202
-      # amd-quark 0.13 imports only in the image built from docker/quark.Dockerfile, a local tag on
-      # hjbog1 that is in no registry.
-      quark_file2file: [aq-quark-test:0.13]
-      quark_ptq: [aq-quark-test:0.13]
-    eval_images:
-      - rocm/ali-private:ubuntu22.04_rocm10.0.0_cp310_torch2.12.0_sglang_d1b000d3_aiter_1bcbf924_20261202
-    source_dirs: [/mnt/md0/yijuchen/models]
-    output_dirs: [/mnt/md0/yijuchen/aq]
-    source: /mnt/md0/yijuchen/models/{model}
-    output: /mnt/md0/yijuchen/aq/{model}-{device}-{pipeline}-issue{issue}
-    work_dir: /mnt/md0/yijuchen/agent-quant-work/issue{issue}
-    port: 31000
-  hjbog2:
-    device: mi308x
-    ssh_user: yijuchen
-    host_ids: ["d1a97607a56c5762", "30207b5e25681acb"]
-    # Any model, and any path under /mnt/md0 or /dev/shm.
-    models: ["*"]
-    gpus: [0, 1, 2, 3, 4, 5, 6, 7]
-    quant_images:
-      ptpc_convert:
-        - rocm/ali-private:ubuntu22.04_rocm10.0.0_cp310_torch2.12.0_sglang_3a2925fe_aiter_1bcbf924_20261204
-      # A local tag in no registry: build it on hjbog2 from docker/quark.Dockerfile before a Quark run.
-      quark_file2file: [aq-quark-test:0.13]
-      quark_ptq: [aq-quark-test:0.13]
-    eval_images:
-      - rocm/ali-private:ubuntu22.04_rocm10.0.0_cp310_torch2.12.0_sglang_3a2925fe_aiter_1bcbf924_20261204
-    # /dev/shm is memory and is emptied when the machine restarts.
-    source_dirs: [/dev/shm, /mnt/md0]
-    output_dirs: [/dev/shm, /mnt/md0]
-    source: /dev/shm/models/{model}
-    output: /mnt/md0/yijuchen/aq/{model}-{device}-{pipeline}-issue{issue}
-    work_dir: /mnt/md0/yijuchen/agent-quant-work/issue{issue}
-    port: 31000
-  # Off whitelist.machines, so without run settings. Their host ids are those of the short host names;
-  # nobody has run `launch host-id` there yet.
-  node1:
-    device: mi308x
-    ssh_user: root123
-    host_ids: ["ddf7249264e9241f"]
-  node2:
-    device: mi308x
-    ssh_user: root123
-    host_ids: ["4831223afd0d3850"]
-  node3:
-    device: mi325x
-    ssh_user: root123
-    host_ids: ["d44a6c68b0514391"]
-  mi355m1405:
-    device: mi355x
-    ssh_user: yijuchen
-    host_ids: ["345be47d07c6071f"]
+# The start comment an owner writes on an Agent_Eval issue.
+eval:
+  start: /run-eval
+  plan_tag: agent-eval:plan

@@ -3,9 +3,9 @@
 A baseline (db/baselines/<id>.yml) is one benchmark run of a source model, the model as its publisher released it, with
 its per-item results in a compressed file next to the record (<id>.items.jsonl.gz). A checkpoint made from that source is
 compared with the baseline whose fingerprint is the one its own run has with the source model in its place: the same model
-revision, benchmark data, eval settings, GPU architecture (and so FP8 encoding), serving image and sglang version. The
-device, TP size and client parallelism are metadata. Nothing here reads the network or the clock, and ties go to the id,
-so the same database always gives the same answer. See docs/database.md, "Accuracy baselines".
+revision, benchmark data, eval settings, the harness (gpu/eval_bench.py's sha256), GPU architecture (and so FP8 encoding),
+serving image and sglang version, under the same schema_version. The device, TP size and client parallelism are metadata. Nothing here reads the network or the clock, and ties go to the id,
+so the same database always gives the same answer. See docs/database.md.
 """
 
 from __future__ import annotations
@@ -19,9 +19,12 @@ from pathlib import Path
 from typing import Any
 
 from . import db as dbm
-from .common import QuantError, slug
+from .common import REPO_ROOT, EvalError, slug
 
 KEY_LEN = 16
+# Bumped when the fingerprint's own structure changes, so an old key never matches a new fingerprint.
+SCHEMA_VERSION = 2
+HARNESS_FILE = REPO_ROOT / "gpu" / "eval_bench.py"
 ITEMS_SUFFIX = ".items.jsonl.gz"
 ITEM_KEYS = ("id", "correct", "score", "truncated")
 # Filled in from the run: a fingerprint built before the run leaves these out, and they then match any value.
@@ -43,9 +46,14 @@ BENCHMARKS: dict[str, dict[str, Any]] = {
 }
 
 
+def harness_sha() -> str:
+    """The sha256 of gpu/eval_bench.py: a change to its prompts or scoring makes older baselines not comparable."""
+    return hashlib.sha256(HARNESS_FILE.read_bytes()).hexdigest()
+
+
 def benchmark(name: str) -> dict:
     if name not in BENCHMARKS:
-        raise QuantError(f"unknown benchmark '{name}' (known: {', '.join(BENCHMARKS)})")
+        raise EvalError(f"unknown benchmark '{name}' (known: {', '.join(BENCHMARKS)})")
     return BENCHMARKS[name]
 
 
@@ -54,14 +62,15 @@ def subset(questions: int) -> str:
 
 
 def fingerprint(bench: str, model: str, revision: str | None, arch: str, fp8: str, image: str, sglang: str | None = None,
-                questions: int | None = None, settings: dict | None = None) -> dict:
+                questions: int | None = None, settings: dict | None = None, harness: str | None = None) -> dict:
     """The fingerprint of a run of ``bench`` on ``model`` at ``revision``. ``settings`` overrides the benchmark's eval
     settings (the run's own, read from its summary); ``sglang`` None leaves the version out, for a run not made yet."""
     spec = benchmark(bench)
     count = int(questions if questions is not None else spec["questions"])
     evaluation = {"questions": count, **{k: v for k, v in spec["eval"].items()}, **(settings or {})}
     data = {**spec["dataset"], "subset": subset(count)}
-    out = {"model": {"repo": model, "revision": revision or "unknown"}, "benchmark": data, "eval": evaluation,
+    out = {"schema_version": SCHEMA_VERSION, "model": {"repo": model, "revision": revision or "unknown"}, "benchmark": data,
+           "eval": evaluation, "harness": {"eval_bench_sha256": harness or harness_sha()},
            "gpu": {"arch": arch, "fp8": fp8}, "serving": {"image": image}}
     if sglang is not None:
         out["serving"]["sglang"] = sglang
@@ -145,10 +154,11 @@ def explain(found: dict, wanted_label: str = "this run") -> list[str]:
     return lines
 
 
-def decide(database: dbm.Database, bench: str, model: str, revision: str | None, arch: str, image: str) -> dict:
+def decide(database: dbm.Database, bench: str, model: str, revision: str | None, arch: str, image: str,
+           questions: int | None = None, settings: dict | None = None) -> dict:
     """Before a run: the baseline of the source model that the run's results will be compared with, or why there is
     none (the closest baseline and the fields where it differs). The sglang version is left out until the run gives it."""
-    fp = fingerprint(bench, model, revision, arch, arch_fp8(database, arch), image)
+    fp = fingerprint(bench, model, revision, arch, arch_fp8(database, arch), image, questions=questions, settings=settings)
     found = find(database, fp)
     near = closest(database, fp) if found is None else {"baseline": None, "differs": [], "count": 0}
     return {"benchmark": bench, "fingerprint": fp, "baseline": found["id"] if found else None,
@@ -175,7 +185,8 @@ def run_fingerprint(database: dbm.Database, summary_data: dict, model: str, revi
     bench = summary_data.get("benchmark")
     spec = benchmark(bench)
     data, settings = summary_data.get("dataset") or {}, summary_data.get("eval") or {}
-    return {"model": {"repo": model, "revision": revision or "unknown"},
+    return {"schema_version": SCHEMA_VERSION, "model": {"repo": model, "revision": revision or "unknown"},
+            "harness": {"eval_bench_sha256": summary_data.get("harness_sha256") or harness_sha()},
             "benchmark": {name: data.get(name) for name in ("name", *spec["dataset"], "subset")},
             "eval": {name: settings.get(name) for name in ("questions", *spec["eval"])},
             "gpu": {"arch": arch, "fp8": arch_fp8(database, arch)}, "serving": {"image": image, "sglang": sglang}}
@@ -188,7 +199,7 @@ def load_run(results_dir: Path, bench: str) -> dict | None:
     if not items.is_file():
         return None
     if not summary_path.is_file():
-        raise QuantError(f"{summary_path} is missing next to {items.name}")
+        raise EvalError(f"{summary_path} is missing next to {items.name}")
     conditions_path = results_dir / "conditions.json"
     conditions = json.loads(conditions_path.read_text(encoding="utf-8")) if conditions_path.is_file() else {}
     return {"dir": results_dir, "summary": json.loads(summary_path.read_text(encoding="utf-8")),
@@ -214,7 +225,7 @@ def baseline_rows(database: dbm.Database, record: dict) -> list[dict]:
     path = database.root / database.location("baseline")["dir"] / record["items"]["file"]
     data = path.read_bytes()
     if sha256(data) != record["items"]["sha256"]:
-        raise QuantError(f"{path.name} does not have the sha256 baseline {record['id']} records")
+        raise EvalError(f"{path.name} does not have the sha256 baseline {record['id']} records")
     return unpack(data)
 
 
@@ -227,25 +238,21 @@ def items_file(record_id_: str) -> str:
     return f"{record_id_}{ITEMS_SUFFIX}"
 
 
-def metric_items_file(result_id: str, metric: str) -> str:
-    return f"{result_id}.{metric}{ITEMS_SUFFIX}"
-
-
 def normalize(rows: list[dict]) -> list[dict]:
     """The rows as the database keeps them: id, correct, score, truncated, sorted by id. Raises on a bad row."""
     out, seen = [], set()
     for i, row in enumerate(rows):
         if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
-            raise QuantError(f"item {i}: needs a string id")
+            raise EvalError(f"item {i}: needs a string id")
         if row["id"] in seen:
-            raise QuantError(f"item {row['id']}: appears more than once")
+            raise EvalError(f"item {row['id']}: appears more than once")
         seen.add(row["id"])
         correct, truncated = row.get("correct"), row.get("truncated", False)
         score = row.get("score", 1.0 if correct else 0.0)
         if not isinstance(correct, bool) or not isinstance(truncated, bool):
-            raise QuantError(f"item {row['id']}: correct and truncated must be true or false")
+            raise EvalError(f"item {row['id']}: correct and truncated must be true or false")
         if isinstance(score, bool) or not isinstance(score, (int, float)) or not 0.0 <= float(score) <= 1.0:
-            raise QuantError(f"item {row['id']}: score must be a number from 0 to 1")
+            raise EvalError(f"item {row['id']}: score must be a number from 0 to 1")
         out.append({"id": row["id"], "correct": correct, "score": float(score), "truncated": truncated})
     return sorted(out, key=lambda r: r["id"])
 
@@ -303,7 +310,7 @@ def item_problems(directory: Path, entry: Any, where: str) -> tuple[list[str], l
         problems.append(f"{where}: sha256 of {entry['file']} is {sha256(data)}, not {entry.get('sha256')}")
     try:
         rows = unpack(data)
-    except (OSError, ValueError, QuantError) as exc:
+    except (OSError, ValueError, EvalError) as exc:
         return problems + [f"{where}: {entry['file']} does not read: {exc}"], None
     if len(rows) != entry.get("count"):
         problems.append(f"{where}: {entry['file']} has {len(rows)} items, not {entry.get('count')}")
@@ -318,12 +325,12 @@ def paired(source: list[dict], test: list[dict]) -> dict:
     other = {r["id"]: r for r in test}
     if set(base) != set(other):
         only_base, only_test = len(set(base) - set(other)), len(set(other) - set(base))
-        raise QuantError(f"the two runs have different items ({only_base} only in the source run, {only_test} only in "
+        raise EvalError(f"the two runs have different items ({only_base} only in the source run, {only_test} only in "
                          "the other); a paired comparison needs the same items")
     ids = sorted(base)
     n = len(ids)
     if n == 0:
-        raise QuantError("no items to compare")
+        raise EvalError("no items to compare")
     diffs = [other[i]["score"] - base[i]["score"] for i in ids]
     mean = sum(diffs) / n
     var = sum((d - mean) ** 2 for d in diffs) / (n - 1) if n > 1 else 0.0
@@ -355,19 +362,21 @@ def paired_lines(stats: dict, title: str, test_label: str = "quantized") -> list
 
 
 def vs_baseline(record: dict, stats: dict) -> dict:
-    """The ``vs_baseline`` entry of a result's accuracy metric."""
+    """The ``vs_baseline`` entry of an eval: the paired delta with its standard error, the discordant items and the
+    exact McNemar p-value."""
     return {"baseline": record["id"], "key": record["key"], "n": stats["n"], "delta": round(stats["delta"], 6),
-            "se": round(stats["se"], 6), "source_only": stats["source_only"], "quantized_only": stats["test_only"]}
+            "se": round(stats["se"], 6), "source_only": stats["source_only"], "test_only": stats["test_only"],
+            "mcnemar_p": round(stats["mcnemar_p"], 6)}
 
 
 def check(database: dbm.Database) -> list[tuple[str, str]]:
-    """(where, message) for every baseline and every result metric whose items or comparison do not hold."""
+    """(where, message) for every baseline and every eval whose items or comparison do not hold."""
     out: list[tuple[str, str]] = []
     bdir = database.root / database.location("baseline")["dir"]
-    rdir = database.root / database.location("result")["dir"]
+    edir = database.root / database.location("eval")["dir"]
     rows_of: dict[str, list[dict] | None] = {}
     seen_keys: dict[str, str] = {}
-    referenced: dict[Path, set[str]] = {bdir: set(), rdir: set()}
+    referenced: dict[Path, set[str]] = {bdir: set(), edir: set()}
     for rid, record in database.records.get("baseline", {}).items():
         where = f"baseline {rid}"
         fp = record.get("fingerprint") or {}
@@ -375,6 +384,8 @@ def check(database: dbm.Database) -> list[tuple[str, str]]:
             continue
         if record.get("key") != key(fp):
             out.append((where, f"key {record.get('key')} is not the fingerprint's ({key(fp)})"))
+        if fp.get("schema_version") != SCHEMA_VERSION:
+            out.append((where, f"fingerprint schema_version is {fp.get('schema_version')}, not {SCHEMA_VERSION}"))
         gpu = fp.get("gpu") or {}
         if gpu.get("arch") != record.get("arch"):
             out.append((where, f"fingerprint gpu.arch {gpu.get('arch')} is not the record's arch {record.get('arch')}"))
@@ -384,9 +395,6 @@ def check(database: dbm.Database) -> list[tuple[str, str]]:
         bench = (fp.get("benchmark") or {}).get("name")
         if bench != record.get("benchmark"):
             out.append((where, f"fingerprint benchmark.name {bench} is not the record's benchmark {record.get('benchmark')}"))
-        device = (record.get("metadata") or {}).get("device")
-        if device and (database.get("device", device) or {}).get("arch") not in (None, record.get("arch")):
-            out.append((where, f"device {device} is not {record.get('arch')}"))
         items = record.get("items") or {}
         if isinstance(items, dict) and isinstance(items.get("file"), str):
             referenced[bdir].add(items["file"])
@@ -396,12 +404,7 @@ def check(database: dbm.Database) -> list[tuple[str, str]]:
         out += [(where, p) for p in problems]
         rows_of[rid] = rows
         if rows is not None:
-            got = summary(rows)
-            for name in ("n", "correct", "truncated"):
-                if (record.get("summary") or {}).get(name) != got[name]:
-                    out.append((f"{where}.summary", f"{name} is {(record.get('summary') or {}).get(name)}, the items give {got[name]}"))
-            if abs(float((record.get("summary") or {}).get("accuracy") or 0) - got["accuracy"]) > 1e-6:
-                out.append((f"{where}.summary", f"accuracy is {(record.get('summary') or {}).get('accuracy')}, the items give {got['accuracy']}"))
+            out += _summary_problems(where, record.get("summary") or {}, rows)
         if record.get("status") == "superseded":
             if record.get("superseded_by") not in database.records.get("baseline", {}):
                 out.append((where, "a superseded baseline needs superseded_by naming an existing baseline"))
@@ -409,46 +412,59 @@ def check(database: dbm.Database) -> list[tuple[str, str]]:
             out.append((where, f"has the fingerprint of baseline {seen_keys[record['key']]}; supersede one of them"))
         else:
             seen_keys[record.get("key")] = rid
-    for rid, result in database.records.get("result", {}).items():
-        for i, metric in enumerate(result.get("accuracy") or []):
-            if not isinstance(metric, dict):
+    for rid, record in database.records.get("eval", {}).items():
+        where = f"eval {rid}"
+        rows = None
+        if isinstance(record.get("items"), dict):
+            referenced[edir].add(str(record["items"].get("file")))
+            if record["items"].get("file") != items_file(rid):
+                out.append((f"{where}.items", f"file must be {items_file(rid)}"))
+            problems, rows = item_problems(edir, record["items"], f"{where}.items")
+            out += [(where, p) for p in problems]
+            if rows is not None:
+                out += _summary_problems(where, record.get("score") or {}, rows)
+        elif record.get("source") == "live":
+            out.append((where, "a live eval needs its items, the per-item results"))
+        entry = record.get("vs_baseline")
+        if not isinstance(entry, dict):
+            continue
+        base = database.get("baseline", str(entry.get("baseline")))
+        if base is None:
+            out.append((where, f"vs_baseline: no baseline {entry.get('baseline')}"))
+            continue
+        if base.get("benchmark") != record.get("benchmark"):
+            out.append((where, f"vs_baseline: baseline {base['id']} is {base.get('benchmark')}, not {record.get('benchmark')}"))
+        if entry.get("key") != base.get("key"):
+            out.append((where, f"vs_baseline: key {entry.get('key')} is not baseline {base['id']}'s ({base.get('key')})"))
+        if rows is None:
+            out.append((where, "vs_baseline needs the eval's items, the per-item results it was computed from"))
+        elif rows_of.get(base["id"]) is not None:
+            try:
+                stats = paired(rows_of[base["id"]], rows)
+            except EvalError as exc:
+                out.append((where, f"vs_baseline: {exc}"))
                 continue
-            where = f"result {rid}.accuracy[{i}]"
-            rows = None
-            if isinstance(metric.get("items"), dict):
-                referenced[rdir].add(str(metric["items"].get("file")))
-                problems, rows = item_problems(rdir, metric["items"], f"{where}.items")
-                out += [(where, p) for p in problems]
-                if rows is not None and abs(summary(rows)["accuracy"] - float(metric.get("value") or 0)) > 1e-6:
-                    out.append((where, f"value {metric.get('value')} is not the accuracy of its items ({summary(rows)['accuracy']})"))
-            paired_entry = metric.get("vs_baseline")
-            if not isinstance(paired_entry, dict):
-                continue
-            base = database.get("baseline", str(paired_entry.get("baseline")))
-            if base is None:
-                continue
-            if BENCHMARKS.get(base.get("benchmark"), {}).get("metric") != metric.get("name"):
-                out.append((where, f"vs_baseline: baseline {base['id']} is {base.get('benchmark')}, not {metric.get('name')}"))
-            if paired_entry.get("key") != base.get("key"):
-                out.append((where, f"vs_baseline: key {paired_entry.get('key')} is not baseline {base['id']}'s ({base.get('key')})"))
-            if rows is None:
-                out.append((where, "vs_baseline needs the metric's items, the per-item results it was computed from"))
-            elif rows_of.get(base["id"]) is not None:
-                try:
-                    stats = paired(rows_of[base["id"]], rows)
-                except QuantError as exc:
-                    out.append((where, f"vs_baseline: {exc}"))
-                    continue
-                want = vs_baseline(base, stats)
-                for name in ("n", "source_only", "quantized_only"):
-                    if paired_entry.get(name) != want[name]:
-                        out.append((where, f"vs_baseline: {name} is {paired_entry.get(name)}, the items give {want[name]}"))
-                for name in ("delta", "se"):
-                    if abs(float(paired_entry.get(name) or 0) - want[name]) > 1e-6:
-                        out.append((where, f"vs_baseline: {name} is {paired_entry.get(name)}, the items give {want[name]}"))
+            want = vs_baseline(base, stats)
+            for name in ("n", "source_only", "test_only"):
+                if entry.get(name) != want[name]:
+                    out.append((where, f"vs_baseline: {name} is {entry.get(name)}, the items give {want[name]}"))
+            for name in ("delta", "se", "mcnemar_p"):
+                if abs(float(entry.get(name) or 0) - want[name]) > 1e-6:
+                    out.append((where, f"vs_baseline: {name} is {entry.get(name)}, the items give {want[name]}"))
     for directory, names in referenced.items():
         if directory.is_dir():
             for path in sorted(directory.glob(f"*{ITEMS_SUFFIX}")):
                 if path.name not in names:
                     out.append((str(path.relative_to(database.root)), "no record names this items file"))
+    return out
+
+
+def _summary_problems(where: str, got_summary: dict, rows: list[dict]) -> list[tuple[str, str]]:
+    got = summary(rows)
+    out = []
+    for name in ("n", "correct", "truncated"):
+        if name in got_summary and got_summary.get(name) != got[name]:
+            out.append((f"{where}.summary", f"{name} is {got_summary.get(name)}, the items give {got[name]}"))
+    if abs(float(got_summary.get("accuracy") or 0) - got["accuracy"]) > 1e-6:
+        out.append((f"{where}.summary", f"accuracy is {got_summary.get('accuracy')}, the items give {got['accuracy']}"))
     return out

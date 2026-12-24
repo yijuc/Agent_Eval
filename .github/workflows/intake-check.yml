@@ -1,0 +1,71 @@
+name: intake-check
+
+# Checks an evaluation request issue (the short form, or an `aeval-request` block of Agent_Quant), posts the check as a
+# comment and, for a new version of the plan, the plan comment: its id is <issue>-<n>, one more than the newest plan
+# comment, posted once and never edited. An owner starts the plan with `/run-eval plan <issue>-<n>` (docs/launching-agent.md);
+# a request from Agent_Quant that an owner already started there needs no start here. This workflow starts no run and sets no
+# label. Issue text is read from the event payload file, never expanded by the shell, and appears in comments only inside code
+# blocks. The concurrency group runs one job per issue at a time, so two jobs never post the same plan id.
+#
+# A comment that starts with /eval-check makes the check again, and writes the launch decision (start or wait for the
+# approver) to the run summary.
+on:
+  issues:
+    types: [opened, edited, reopened]
+  issue_comment:
+    types: [created, edited, deleted]
+
+permissions: {}
+
+concurrency:
+  group: intake-check-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    if: >-
+      startsWith(github.event.issue.title, '[eval]') && github.event.issue.pull_request == null &&
+      (github.event_name == 'issues' || startsWith(github.event.comment.body, '/eval-check'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Check the request
+        run: python scripts/eval_cli.py intake check --event "$GITHUB_EVENT_PATH" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Launch decision
+        if: ${{ github.event_name == 'issue_comment' && !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/eval_cli.py launch check --event "$GITHUB_EVENT_PATH" --repo "$GITHUB_REPOSITORY" --live >> "$GITHUB_STEP_SUMMARY"
+      - name: Comment on the issue
+        if: ${{ github.event_name == 'issues' && !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ github.event.issue.number }}
+        run: |
+          python scripts/eval_cli.py intake comment --event "$GITHUB_EVENT_PATH" --repo "$REPO" --live \
+            --plan-out "$RUNNER_TEMP/plan-comment.json" --out "$RUNNER_TEMP/comment.json" || true
+          if [ -f "$RUNNER_TEMP/plan-comment.json" ]; then
+            gh api --method POST "repos/$REPO/issues/$ISSUE/comments" --input "$RUNNER_TEMP/plan-comment.json" > /dev/null
+          fi
+          marker="$(jq -r '.body | split("\n")[0]' "$RUNNER_TEMP/comment.json")"
+          ids="$(MARKER="$marker" gh api --paginate "repos/$REPO/issues/$ISSUE/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | split("\n")[0]) == env.MARKER) | .id')"
+          id="${ids%%$'\n'*}"
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/$REPO/issues/comments/$id" --input "$RUNNER_TEMP/comment.json" > /dev/null
+          else
+            gh api --method POST "repos/$REPO/issues/$ISSUE/comments" --input "$RUNNER_TEMP/comment.json" > /dev/null
+          fi

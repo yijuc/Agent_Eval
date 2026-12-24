@@ -11,7 +11,7 @@ sglang.test.few_shot_gsm8k, through the server's native /generate endpoint. Writ
 
 and prints the Accuracy / Invalid / Latency / Output throughput lines of few_shot_gsm8k. Standard library only.
 MMMU-Pro and HLE are to be added as further benchmarks (HLE with a judge model whose name and prompt hash go into the
-summary's eval settings); scripts/quantlib/baseline.py lists the benchmarks the database knows.
+summary's eval settings); scripts/evallib/baseline.py lists the benchmarks the database knows.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 INVALID = -9999999
-# The GSM8K test set at a fixed commit of openai/grade-school-math; scripts/quantlib/baseline.py pins the same file.
+# The GSM8K test set at a fixed commit of openai/grade-school-math; scripts/evallib/baseline.py pins the same file.
 GSM8K = {
     "dataset": "openai/grade-school-math",
     "revision": "3101c7d5072418e28b9008a6636bde82a006892c",
@@ -172,7 +172,7 @@ def run_gsm8k(args) -> int:
         "benchmark": "gsm8k", "client": "gpu/eval_bench.py", "n": n, "correct": correct, "accuracy": correct / n,
         "invalid": invalid / n, "truncated": sum(1 for r in rows if r["truncated"]), "latency_s": round(latency, 3),
         "output_throughput": round(tokens / latency, 3) if latency > 0 else None, "completion_tokens": tokens,
-        "parallel": args.parallel,
+        "parallel": args.parallel, "harness_sha256": sha256_file(Path(__file__).resolve()),
         "dataset": {"name": "gsm8k", **pin, "subset": f"first-{n}"},
         "eval": {"questions": n, "shots": args.num_shots, "max_new_tokens": args.max_new_tokens,
                  "sampling": {"temperature": 0.0}, "prompt": PROMPT, "stop": STOP, "judge": None},

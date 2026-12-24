@@ -1,0 +1,90 @@
+# Record kinds of the evaluation database. scripts/evallib/db.py checks every file against this schema, and
+# scripts/evallib/baseline.py (check) holds baselines and evals to the rules a schema cannot say: the fingerprint
+# key, the per-item files and the paired comparison. See docs/database.md.
+#
+# Field types: id (file name stem), str, int, num, bool, date, enum (values), object (fields), list (of: ...), map, any.
+# `nullable: true` lets a field be null; `required: true` makes it a mandatory key.
+benchmarks: [gsm8k]
+eval_id_pattern: '^ev-\d{8}-[a-z0-9][a-z0-9.-]*-[a-z0-9]+-\d{4}$'
+
+kinds:
+  # A GPU architecture or device (db/gpus.yml, one list per file key).
+  arch:
+    location: {file: db/gpus.yml, key: archs}
+    fields:
+      id: {type: id, required: true}
+      family: {type: str, required: true}
+      fp8_format: {type: str, required: true}
+      mx_scaled_mfma: {type: bool}
+      native_matrix_dtypes: {type: list, of: {type: str}}
+      notes: {type: str}
+      sources: {type: list, of: {type: any}}
+      updated: {type: date}
+  device:
+    location: {file: db/gpus.yml, key: devices}
+    fields:
+      id: {type: id, required: true}
+      name: {type: str, required: true}
+      arch: {type: ref, kind: arch, required: true}
+      cu: {type: int}
+      hbm_gb: {type: num}
+      hbm_tbps: {type: num}
+      peak_dense_tflops: {type: map}
+      confidence: {type: str}
+      notes: {type: str}
+      interconnect: {type: any}
+      sources: {type: list, of: {type: any}}
+      updated: {type: date}
+
+  # One benchmark run of a source model, keyed by the fingerprint (docs/database.md, "Fingerprint").
+  baseline:
+    location: {dir: db/baselines}
+    fields:
+      id: {type: id, required: true}
+      title: {type: str, required: true}
+      benchmark: {type: enum, values_from: benchmarks, required: true}
+      arch: {type: ref, kind: arch, required: true}
+      status: {type: enum, values: [confirmed, trial, superseded], required: true}
+      superseded_by: {type: ref, kind: baseline}
+      key: {type: str, required: true}
+      fingerprint: {type: map, required: true}
+      summary: {type: object, required: true, fields: {n: {type: int, required: true}, correct: {type: int, required: true}, accuracy: {type: num, required: true}, truncated: {type: int, required: true}}}
+      items: {type: object, required: true, fields: {file: {type: str, required: true}, sha256: {type: str, required: true}, count: {type: int, required: true}}}
+      metadata: {type: map}
+      measured: {type: date, required: true}
+      notes: {type: str}
+      sources: {type: list, of: {type: any}}
+      recorded: {type: date, required: true}
+
+  # One evaluation of any checkpoint. eval id: ev-<YYYYMMDD>-<model short name>-<benchmark>-<4 digit number>, never changed.
+  eval:
+    location: {dir: db/evals}
+    fields:
+      id: {type: id, required: true}
+      benchmark: {type: enum, values_from: benchmarks, required: true}
+      status: {type: enum, values: [confirmed, trial, superseded], required: true}
+      superseded_by: {type: ref, kind: eval}
+      # live: measured by a job of this repository; legacy-handoff: a score copied from a hand-off document, nothing else.
+      source: {type: enum, values: [live, legacy-handoff], required: true}
+      subject:
+        type: object
+        required: true
+        fields:
+          kind: {type: enum, values: [source_model, quantized_checkpoint], required: true}
+          model: {type: str, required: true}
+          model_revision: {type: str, nullable: true}
+          checkpoint: {type: str, nullable: true}
+          manifest_sha256: {type: str, nullable: true}
+          quant_ref: {type: any, nullable: true}
+      # null for a legacy score: it cannot be paired with a baseline.
+      key: {type: str, nullable: true}
+      fingerprint: {type: map, nullable: true}
+      score: {type: object, required: true, fields: {accuracy: {type: num, required: true}, n: {type: int, required: true}, truncated: {type: int, nullable: true}, invalid: {type: num, nullable: true}, repeats: {type: int}, runs: {type: list, of: {type: num}}}}
+      vs_baseline: {type: map}
+      items: {type: object, fields: {file: {type: str, required: true}, sha256: {type: str, required: true}, count: {type: int, required: true}}}
+      conditions: {type: map}
+      requested_by: {type: map}
+      measured: {type: date, required: true}
+      recorded: {type: date, required: true}
+      notes: {type: str}
+      sources: {type: list, of: {type: any}}

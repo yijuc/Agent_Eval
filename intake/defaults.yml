@@ -1,0 +1,20 @@
+# Defaults of the short issue form (intake/schema.yml): a human fills in only the model, the checkpoint, the target machine
+# and the benchmark; everything else comes from here. Agent_Eval owns this file, so a change here is a reviewed change
+# of what every short request means. A value in an `aeval-request` block overrides the same value here.
+#
+#   revision        Model revision: empty means the commit the Hub gives for the main branch when the plan is made.
+#   image           Eval image: empty means the first of the machine's eval_images in infra/hosts.yml.
+#   tp              Tensor parallel size.
+#   gpus            GPU indices: empty means the job picks idle ones among the machine's gpus.
+#   questions       The first N test questions of the benchmark (200: the first 200 of GSM8K).
+#   shots, parallel, max_new_tokens
+#                   Few-shot examples in the prompt, concurrent requests of the client, and the generation limit.
+request:
+  revision: ""
+  image: ""
+  tp: 1
+  gpus: ""
+  questions: 200
+  shots: 5
+  parallel: 128
+  max_new_tokens: 512

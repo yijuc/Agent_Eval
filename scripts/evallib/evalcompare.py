@@ -14,7 +14,7 @@ from pathlib import Path
 from . import baseline as bl
 from . import db as dbm
 from . import yamlio
-from .common import QuantError
+from .common import EvalError
 
 BENCHMARKS = ("gsm8k",)
 
@@ -22,13 +22,13 @@ BENCHMARKS = ("gsm8k",)
 def load_job(job_dir: Path) -> dict:
     path = Path(job_dir) / "job.yml"
     if not path.is_file():
-        raise QuantError(f"{job_dir} has no job.yml (was it made by quant_cli.py generate?)")
+        raise EvalError(f"{job_dir} has no job.yml (was it made by eval_cli.py generate?)")
     return yamlio.load(path)
 
 
 def tests_source(job: dict) -> bool:
     """Whether the job's checkpoint is the source model itself: an accuracy test of the model as published."""
-    return job.get("kind") == "eval" and (job.get("test") or {}).get("kind") == "source"
+    return (job.get("test") or {}).get("kind") == "source"
 
 
 def _sglang(run: dict) -> str:
@@ -77,14 +77,14 @@ def compare(job_dir: Path, database: dbm.Database, bench: str = "gsm8k") -> dict
 
 
 def label(job: dict) -> str:
-    return "checkpoint" if job.get("kind") == "eval" else "quantized"
+    return "checkpoint"
 
 
 def lines(found: dict, job_dir: Path) -> list[str]:
     job, bench = found["job"], found["benchmark"]
     title = bl.benchmark(bench)["title"]
     model = job["model"]
-    tested = job["paths"].get("output_path") if job.get("kind") != "eval" else job["test"].get("hf_id") or job["paths"]["output_path"]
+    tested = job["test"].get("hf_id") or job["paths"]["checkpoint_path"]
     target = job["target"]
     out = [f"job {job.get('name')}: {tested} on {target.get('device') or target['arch']} ({target['arch']})"]
     test = found["test"]
@@ -92,7 +92,7 @@ def lines(found: dict, job_dir: Path) -> list[str]:
         return out + [f"no {title} results in {job_dir}/{job.get('results_dir') or 'results'}: run ./run.sh eval on the GPU "
                       "host and bring results/ back"]
     summary = bl.summary(test["rows"])
-    what = "checkpoint" if job.get("kind") == "eval" else "quantized checkpoint"
+    what = "checkpoint"
     out.append(f"{title} run of the {what}: accuracy {summary['accuracy']:.4f} ({summary['correct']}/{summary['n']}, "
                f"{summary['truncated']} truncated), measured on {target.get('device') or target['arch']}, "
                f"image {_image(job, test)}, sglang {_sglang(test)}")
@@ -118,7 +118,7 @@ def lines(found: dict, job_dir: Path) -> list[str]:
         out.append("no stored baseline matches this run's fingerprint, so there is nothing to compare with:")
         out += [f"  {line}" for line in bl.explain({"baseline": found["closest"], "differs": found["differs"]}, "this run")]
         out.append(f"Run the source model once with the same settings: on the GPU host, `SOURCE_EVAL=1 ./run.sh eval-source` "
-                   f"in run/{job.get('name')}, bring results/ back, then `python3 scripts/quant_cli.py record "
+                   f"in run/{job.get('name')}, bring results/ back, then `python3 scripts/eval_cli.py record "
                    f"run/{job.get('name')}` proposes its baseline and compares with it.")
         return out
     out += bl.paired_lines(found["stats"], title, label(job))

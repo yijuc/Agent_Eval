@@ -1,4 +1,4 @@
-"""Shared test helpers: scratch copies of the database and a CLI runner."""
+"""Shared helpers for tests."""
 
 from __future__ import annotations
 
@@ -9,21 +9,23 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from quantlib import yamlio
-from quantlib.cli import main
-from quantlib.common import REPO_ROOT
+from evallib import yamlio
+from evallib.cli import main
+from evallib.common import REPO_ROOT
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
+SKELETON = ("db", "infra", "intake", "gpu")
 
 
 class ScratchRepo(unittest.TestCase):
-    """A test case with a private copy of db/ under ``self.root``."""
+    """A test case with a private copy of the data directories under ``self.root``."""
 
     def setUp(self) -> None:
         super().setUp()
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        shutil.copytree(REPO_ROOT / "db", self.root / "db")
+        for name in SKELETON:
+            shutil.copytree(REPO_ROOT / name, self.root / name)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -41,8 +43,9 @@ class ScratchRepo(unittest.TestCase):
         yamlio.write(path, data)
 
 
-def run_cli(*argv: str) -> tuple[int, str, str]:
+def run_cli(*argv: str, root: Path | None = None) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
+    args = (["--root", str(root)] if root else []) + list(argv)
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        code = main(list(argv))
+        code = main(args)
     return code, out.getvalue(), err.getvalue()

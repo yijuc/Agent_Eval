@@ -18,7 +18,7 @@ from pathlib import Path
 
 from . import db as dbmod
 from . import yamlio
-from .common import ID_RE, REPO_ROOT, QuantError, today
+from .common import ID_RE, REPO_ROOT, EvalError, today
 
 PROPOSAL_DIR = Path("db") / "proposals"
 OPS = ("add", "update", "supersede")
@@ -28,7 +28,7 @@ FILE_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
 
 def new_proposal(proposal_id: str, reason: str, changes: list[dict], created_by: str, problems: list[str] | None = None) -> dict:
     if not ID_RE.match(proposal_id):
-        raise QuantError(f"'{proposal_id}' is not a valid proposal id")
+        raise EvalError(f"'{proposal_id}' is not a valid proposal id")
     return {
         "id": proposal_id,
         "status": "pending",
@@ -54,21 +54,21 @@ def write(proposal: dict, root: Path = REPO_ROOT, directory: Path | None = None,
     target_dir = Path(directory) if directory else Path(root) / PROPOSAL_DIR
     path = target_dir / f"{proposal['id']}.yml"
     if path.exists():
-        raise QuantError(f"{path} already exists; pick another proposal id")
+        raise EvalError(f"{path} already exists; pick another proposal id")
     listed = sorted(name for change in proposal.get("changes") or [] for name in change.get("files") or [])
     if sorted(files or {}) != listed:
-        raise QuantError(f"the proposal lists the files {', '.join(listed) or 'none'} but was given "
+        raise EvalError(f"the proposal lists the files {', '.join(listed) or 'none'} but was given "
                          f"{', '.join(sorted(files or {})) or 'none'}")
     if files:
         staged = staged_dir(path)
         if staged.exists():
-            raise QuantError(f"{staged} already exists; pick another proposal id")
+            raise EvalError(f"{staged} already exists; pick another proposal id")
         staged.mkdir(parents=True)
         for name, data in files.items():
             (staged / name).write_bytes(data)
     yamlio.write(path, proposal, header=(
         "Database change proposal. Review it, then apply with\n"
-        f"  python3 scripts/quant_cli.py db apply --proposal {path.name} --confirm --by <your name>"
+        f"  python3 scripts/eval_cli.py db apply --proposal {path.name} --confirm --by <your name>"
         + (f"\nThe files its records add are in {staged_dir(path).name}/." if files else "")
     ))
     return path
@@ -77,7 +77,7 @@ def write(proposal: dict, root: Path = REPO_ROOT, directory: Path | None = None,
 def load(path: Path) -> dict:
     data = yamlio.load(path)
     if not isinstance(data, dict) or "changes" not in data:
-        raise QuantError(f"{path} is not a proposal")
+        raise EvalError(f"{path} is not a proposal")
     return data
 
 
@@ -130,14 +130,14 @@ def _apply_changes(root: Path, proposal: dict, schema: dict, staged: Path | None
             record = change["record"]
             path = directory / f"{record.get('id')}.yml"
             if path.exists():
-                raise QuantError(f"cannot add {change['kind']} '{record.get('id')}': it already exists")
+                raise EvalError(f"cannot add {change['kind']} '{record.get('id')}': it already exists")
             for name in change.get("files") or []:
                 source, target = (staged / name) if staged else None, directory / name
                 if source is None or not source.is_file():
-                    raise QuantError(f"the file {name} of {change['kind']} '{record.get('id')}' is not in "
+                    raise EvalError(f"the file {name} of {change['kind']} '{record.get('id')}' is not in "
                                      f"{staged.name if staged else 'the proposal'}/")
                 if target.exists():
-                    raise QuantError(f"cannot add {name}: it already exists")
+                    raise EvalError(f"cannot add {name}: it already exists")
                 directory.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, target)
                 written.append(target)
@@ -145,7 +145,7 @@ def _apply_changes(root: Path, proposal: dict, schema: dict, staged: Path | None
         else:
             path = directory / f"{change['id']}.yml"
             if not path.exists():
-                raise QuantError(f"no {change['kind']} '{change['id']}' to {change['op']}")
+                raise EvalError(f"no {change['kind']} '{change['id']}' to {change['op']}")
             record = yamlio.load(path)
             if change["op"] == "update":
                 record.update(change.get("set") or {})
@@ -173,7 +173,7 @@ def dry_run(proposal: dict, root: Path = REPO_ROOT, staged: Path | None = None) 
         shutil.copytree(root / "db", scratch / "db")
         try:
             _apply_changes(scratch, proposal, schema, staged)
-        except QuantError as exc:
+        except EvalError as exc:
             return [str(exc)]
         return [str(p) for p in dbmod.check(scratch)]
 

@@ -1,0 +1,98 @@
+id: dsv41-flash-1017-fp4ptpc-mi308x
+title: DeepSeek-V4.1-Flash-1017 FP4PTPC on MI308X (PTPC dense, MXFP4 experts kept, A8W4 MoE)
+model: deepseek-v4.1-flash-1017
+arch: gfx942
+devices: [mi308x]
+status: confirmed
+preferred: true
+pipeline: ptpc_convert
+recipe: recipes/ptpc-convert
+source_checkpoint:
+  hf_id: deepseek-ai/DeepSeek-V4.1-Flash-1017
+  revision: 08c8657f02291e11b6f6b63e0e16014f8e748518
+  format: "fp8 32x32 E8M0 blocks (dense), fp4 experts"
+checkpoint:
+  hf_id: ginsongsong/DeepSeek-V4.1-Flash-1017-FP4PTPC
+  revision: fe9de2f44d722ef095dc3bb4b24380dbb8ff539d
+  total_bytes: 510299745064
+  quant_method: w8a8_fp8
+  scale_fmt: ue8m0
+schemes:
+  embedding: bf16
+  lm_head: bf16
+  norm: keep
+  router: bf16
+  attn_proj: fp8_ptpc
+  attn_bmm: keep
+  indexer_proj: fp8_ptpc
+  shared_expert: fp8_ptpc
+  routed_expert: mxfp4_w4a8
+  aux_proj: fp8_ptpc
+  lookup_table: keep
+  other: keep
+  draft.attn_proj: fp8_ptpc
+  draft.attn_bmm: keep
+  draft.shared_expert: fp8_ptpc
+  draft.routed_expert: mxfp4_w4a8
+  draft.aux_proj: fp8_ptpc
+  draft.router: bf16
+  draft.embedding: bf16
+  draft.lm_head: bf16
+  vision.attn_proj: bf16
+  vision.dense_mlp: bf16
+  vision.aux_proj: bf16
+kernels:
+  attn_proj: [gfx942-fp8-ptpc-ck-bpreshuffle, gfx942-fp8-gemv-triton-smallm]
+  shared_expert: [gfx942-fp8-ptpc-ck-bpreshuffle, gfx942-fp8-gemv-triton-smallm]
+  routed_expert: [gfx942-a8w4-flydsl-a16wmix]
+  attn_bmm: [gfx942-wo-a-bf16]
+software:
+  image: "rocm/ali-private:ubuntu22.04_rocm10.0.0_cp310_torch2.12.0_sglang_a512ebfa_aiter_2f8175a1_20261116 (ID 9810e046)"
+  sglang: "AFDEAPAC/sglang a512ebfa26, branch dsv4.1-flash-ptpc-20261116"
+  aiter: "AFDEAPAC/aiter 2f8175a13e"
+  machine: "hjbog2 (8x MI308X)"
+  conversion: "PTPC_IMAGE=<ROCm image with torch + safetensors> recipes/ptpc-convert/to_ptpc.sh <models>/DeepSeek-V4.1-Flash-1017 <models>/DeepSeek-V4.1-Flash-1017-FP4PTPC (family auto-detected as dsv41)"
+accuracy:
+  - name: gsm8k
+    value: 0.914
+    n: 1319
+    repeats: 2
+    conditions: {tp: 8, prefill_cp: 8, container: yijuchen_dsv41_cp_1129, runs: "0.914, 0.914", shots: not recorded}
+    measured: "2026-11-30"
+    source: handoff-1129
+  - name: gsm8k
+    value: 0.911
+    n: 1319
+    repeats: 2
+    conditions: {tp: 4, prefill_cp: 4, container: yijuchen_dsv41_cp_1129, runs: "0.908, 0.914", shots: not recorded}
+    measured: "2026-11-30"
+    source: handoff-1129
+    note: Mean of the two runs.
+performance:
+  - {name: tpot_ms, value: 7.75, conditions: {tp: 4, dspark: false, concurrency: 1, workload: 2c-request}, measured: "2026-11-17", source: kernel-report}
+  - {name: tpot_ms, value: 9.66, conditions: {tp: 4, dspark: false, concurrency: 4, workload: 2c-request}, measured: "2026-11-17", source: kernel-report}
+  - {name: tpot_ms, value: 11.66, conditions: {tp: 4, dspark: false, concurrency: 8, workload: 2c-request}, measured: "2026-11-17", source: kernel-report}
+  - {name: tpot_ms, value: 2.10, conditions: {tp: 4, dspark: true, concurrency: 1, workload: 2c-request}, measured: "2026-11-17", source: kernel-report}
+  - {name: tpot_ms, value: 4.29, conditions: {tp: 4, dspark: true, concurrency: 4, workload: 2c-request}, measured: "2026-11-17", source: kernel-report}
+  - {name: tpot_ms, value: 7.09, conditions: {tp: 4, dspark: true, concurrency: 8, workload: 2c-request}, measured: "2026-11-17", source: kernel-report}
+  - {name: tpot_ms, value: 7.65, conditions: {tp: 8, dspark: false, concurrency: 1, workload: 2c-request}, measured: "2026-11-17", source: kernel-report}
+  - {name: tpot_ms, value: 8.97, conditions: {tp: 8, dspark: false, concurrency: 4, workload: 2c-request}, measured: "2026-11-17", source: kernel-report}
+  - {name: tpot_ms, value: 10.36, conditions: {tp: 8, dspark: false, concurrency: 8, workload: 2c-request}, measured: "2026-11-17", source: kernel-report}
+  - {name: tpot_ms, value: 2.20, conditions: {tp: 8, dspark: true, concurrency: 1, workload: 2c-request}, measured: "2026-11-17", source: kernel-report}
+  - {name: tpot_ms, value: 3.76, conditions: {tp: 8, dspark: true, concurrency: 4, workload: 2c-request}, measured: "2026-11-17", source: kernel-report}
+  - {name: tpot_ms, value: 5.34, conditions: {tp: 8, dspark: true, concurrency: 8, workload: 2c-request}, measured: "2026-11-17", source: kernel-report}
+notes: >-
+  Workload 2c-request: input 100k tokens (90k shared prefix + 10k random, cache hit 0.9), output
+  1.5k, ATOM benchmark method; random input inflates the DSPARK acceptance length (5.1-5.5), so
+  DSPARK-on numbers are optimistic. Main-model PTPC scales are powers of two (E8M0 grid); the
+  draft (mtp.*) uses plain amax/448 scales. The safetensors headers at fe9de2f4 show PTPC
+  (F32 [N, 1] weight_scale) on mtp.* dense weights, although the bundled
+  ptpc_conversion_manifest.json still lists keep_rules prefixes ["mtp."]; the manifest does not
+  describe this revision. Router stays BF16; wo_a and the Engram tables keep their FP8 block
+  format (wo_a is dequantized to BF16 at load).
+sources:
+  - {id: kernel-report, kind: report, ref: "user store reports/dsv41_mi308x_vs_mi355x_kernels.md, sections 1-2", date: "2026-11-18"}
+  - {id: handoff-1129, kind: report, ref: "user store handoff_20261129_dsv41_prefill.md, SESSION H2 (hjbog2)", date: "2026-11-30"}
+  - {id: hf-ptpc, kind: hf, ref: "ginsongsong/DeepSeek-V4.1-Flash-1017-FP4PTPC@fe9de2f4 config.json and safetensors headers", date: "2026-12-08"}
+  - {id: recipe, kind: file, ref: "recipes/ptpc-convert (to_ptpc.sh, family auto-detected as dsv41)", date: "2026-12-08"}
+recorded: "2026-12-08"

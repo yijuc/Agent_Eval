@@ -1,0 +1,43 @@
+# Legacy import from Agent_Quant; see docs/database.md (Legacy evals).
+id: ev-20261130-dsv41-flash-1017-fp4ptpc-gsm8k-0001
+benchmark: gsm8k
+status: trial
+source: legacy-handoff
+subject:
+  kind: quantized_checkpoint
+  model: deepseek-ai/DeepSeek-V4.1-Flash-1017
+  model_revision: 08c8657f02291e11b6f6b63e0e16014f8e748518
+  checkpoint: ginsongsong/DeepSeek-V4.1-Flash-1017-FP4PTPC@fe9de2f44d722ef095dc3bb4b24380dbb8ff539d
+  manifest_sha256: null
+  quant_ref:
+    repo: yijuc/Agent_Quant
+    result: dsv41-flash-1017-fp4ptpc-mi308x
+key: null
+fingerprint: null
+score:
+  accuracy: 0.914
+  n: 1319
+  truncated: null
+  invalid: null
+  repeats: 2
+  runs:
+  - 0.914
+  - 0.914
+conditions:
+  tp: 8
+  prefill_cp: 8
+  container: yijuchen_dsv41_cp_1129
+  shots: not recorded
+requested_by:
+  repo: yijuc/Agent_Quant
+  result: dsv41-flash-1017-fp4ptpc-mi308x
+measured: '2026-11-30'
+recorded: '2026-12-24'
+notes: 'Imported from Agent_Quant''s result record dsv41-flash-1017-fp4ptpc-mi308x (legacy-handoff): the
+  score as that record has it, never rerun here; it has no per-item results and no fingerprint, so it
+  is not comparable with a baseline.'
+sources:
+- id: handoff-1129
+  kind: report
+  ref: user store handoff_20261129_dsv41_prefill.md, SESSION H2 (hjbog2)
+  date: '2026-11-30'

@@ -1,0 +1,39 @@
+# Legacy import from Agent_Quant; see docs/database.md (Legacy evals).
+id: ev-20261206-kimi-k2.5-w4a8-gsm8k-0002
+benchmark: gsm8k
+status: trial
+source: legacy-handoff
+subject:
+  kind: quantized_checkpoint
+  model: moonshotai/Kimi-K2.5
+  model_revision: null
+  checkpoint: amd/Kimi-K2.5-W4A8
+  manifest_sha256: null
+  quant_ref:
+    repo: yijuc/Agent_Quant
+    result: kimi-k2.5-w4a8-kvfp8-mi325x
+key: null
+fingerprint: null
+score:
+  accuracy: 0.936
+  n: 1319
+  truncated: null
+  invalid: null
+  repeats: 1
+conditions:
+  kv_cache: fp8_e4m3
+  shots: 5
+  tp: 8
+requested_by:
+  repo: yijuc/Agent_Quant
+  result: kimi-k2.5-w4a8-kvfp8-mi325x
+measured: '2026-12-06'
+recorded: '2026-12-24'
+notes: 'Imported from Agent_Quant''s result record kimi-k2.5-w4a8-kvfp8-mi325x (legacy-handoff): the score
+  as that record has it, never rerun here; it has no per-item results and no fingerprint, so it is not
+  comparable with a baseline.'
+sources:
+- id: kimi-kv
+  kind: report
+  ref: user store reports/fp8_kv_cast_mi325x_kernel_draft.md (internal draft)
+  date: '2026-12-06'

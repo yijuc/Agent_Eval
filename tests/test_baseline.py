@@ -1,4 +1,4 @@
-"""Accuracy baselines: the fingerprint, matching and why a baseline does not match, the per-item files, the paired
+"""Accuracy baselines and evals: the fingerprint, matching and why a baseline does not match, the per-item files, the paired
 comparison, and what db check holds them to."""
 
 import gzip
@@ -7,9 +7,9 @@ import json
 import shutil
 import unittest
 
-from quantlib import baseline as bl
-from quantlib import db
-from quantlib.common import REPO_ROOT, QuantError
+from evallib import baseline as bl
+from evallib import db
+from evallib.common import REPO_ROOT, EvalError
 from tests.helpers import ScratchRepo
 
 IMAGE = "rocm/sgl-dev:eval"
@@ -81,7 +81,7 @@ class ItemsTest(unittest.TestCase):
         for bad, why in (([{"id": "a", "correct": "yes"}], "true or false"), ([{"correct": True}], "string id"),
                          ([{"id": "a", "correct": True}, {"id": "a", "correct": True}], "more than once"),
                          ([{"id": "a", "correct": True, "score": 2}], "from 0 to 1")):
-            with self.assertRaises(QuantError) as caught:
+            with self.assertRaises(EvalError) as caught:
                 bl.normalize(bad)
             self.assertIn(why, str(caught.exception))
 
@@ -107,7 +107,7 @@ class PairedTest(unittest.TestCase):
         self.assertAlmostEqual(stats["mcnemar_p"], 2 / 2 ** 10)
 
     def test_the_runs_must_have_the_same_items(self):
-        with self.assertRaises(QuantError) as caught:
+        with self.assertRaises(EvalError) as caught:
             bl.paired(rows([True, True]), rows([True]))
         self.assertIn("1 only in the source run", str(caught.exception))
 
@@ -125,27 +125,29 @@ class BaselineRecordsTest(ScratchRepo):
         (self.root / "db" / "baselines" / record["items"]["file"]).write_bytes(data)
         return record
 
-    def result_with(self, base: dict, correct: list[bool], **change) -> dict:
+    def eval_with(self, base: dict, correct: list[bool], **change) -> dict:
+        rid = "ev-20261221-qwen3-gsm8k-0001"
         data = bl.pack(rows(correct))
-        result = next(r for r in db.load(self.root).all("result"))
-        result = json.loads(json.dumps(result))
-        result["id"], result["preferred"] = "a-paired-result", False
-        name = bl.metric_items_file(result["id"], "gsm8k")
         stats = bl.paired(bl.unpack((self.root / "db" / "baselines" / base["items"]["file"]).read_bytes()), rows(correct))
-        result["accuracy"] = [{"name": "gsm8k", "value": bl.summary(rows(correct))["accuracy"], "n": len(correct),
-                               "conditions": {"shots": 5}, "measured": "2026-12-21", "source": result["sources"][0]["id"],
-                               "items": bl.items_entry(name, data, rows(correct)),
-                               "vs_baseline": {**bl.vs_baseline(base, stats), **change}}]
-        self.write_yaml(f"db/results/{result['id']}.yml", result)
-        (self.root / "db" / "results" / name).write_bytes(data)
-        return result
+        got = bl.summary(rows(correct))
+        record = {"id": rid, "benchmark": "gsm8k", "status": "trial", "source": "live",
+                  "subject": {"kind": "quantized_checkpoint", "model": "Qwen/Qwen3-0.6B", "model_revision": "c" * 40,
+                              "checkpoint": "/mnt/md0/x", "manifest_sha256": None, "quant_ref": None},
+                  "key": base["key"], "fingerprint": base["fingerprint"],
+                  "score": {"accuracy": got["accuracy"], "n": got["n"], "truncated": got["truncated"], "invalid": 0.0},
+                  "items": bl.items_entry(bl.items_file(rid), data, rows(correct)),
+                  "vs_baseline": {**bl.vs_baseline(base, stats), **change}, "conditions": {"tp": 1},
+                  "measured": "2026-12-21", "recorded": "2026-12-21"}
+        self.write_yaml(f"db/evals/{rid}.yml", record)
+        (self.root / "db" / "evals" / bl.items_file(rid)).write_bytes(data)
+        return record
 
     def problems(self) -> list[str]:
         return [str(p) for p in db.check(self.root)]
 
     def test_a_baseline_and_a_paired_result_pass_the_check(self):
         base = self.baseline([True, True, False, True])
-        self.result_with(base, [True, False, False, True])
+        self.eval_with(base, [True, False, False, True])
         self.assertEqual(self.problems(), [])
         stored = db.load(self.root)
         self.assertEqual(stored.get("baseline", base["id"])["summary"], {"n": 4, "correct": 3, "accuracy": 0.75, "truncated": 0})
@@ -153,7 +155,7 @@ class BaselineRecordsTest(ScratchRepo):
 
     def test_the_check_names_what_does_not_hold(self):
         base = self.baseline([True, True, False, True])
-        self.result_with(base, [True, False, False, True], delta=-0.5)
+        self.eval_with(base, [True, False, False, True], delta=-0.5)
         self.edit_yaml(f"db/baselines/{base['id']}.yml", lambda r: r.update(key="0" * 16))
         (self.root / "db" / "baselines" / "stray.items.jsonl.gz").write_bytes(bl.pack(rows([True])))
         text = "\n".join(self.problems())

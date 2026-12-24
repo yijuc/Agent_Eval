@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Per-GPU locks and a FIFO queue for the shared GPU hosts (docs/launching-agent.md, "GPU lock").
+
+    aq-gpu-lock [--dir DIR] run --gpus 4,5 --repo yijuc/Agent_Eval --issue 7 --job NAME [--timeout-hours 12] -- COMMAND...
+    aq-gpu-lock [--dir DIR] status [--json]
+    aq-gpu-lock sha256
+
+`run` writes a ticket into DIR/queue/ (the file name sorts by time: FIFO) and waits for its turn: no earlier live ticket needs
+any of its GPUs. Then it takes DIR/gpu<N>.lock with flock for every GPU, in ascending order (so two jobs never deadlock), runs
+COMMAND and releases everything when COMMAND ends. The lock is the kernel's flock on an open file, so it goes away with the
+process, whatever happens to it; a ticket whose process is gone, or that is older than --timeout-hours, is removed by the next
+waiter. The lock only orders our own jobs: the idle check of gpu/common.sh (aq_need_idle) still guards against other projects,
+and `gpus:` of infra/hosts.yml stays the hard limit. Python 3.6 and the standard library only: the GPU hosts' python3 is old.
+"""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+DEFAULT_DIR = os.environ.get("AQ_LOCK_DIR", "/mnt/md0/yijuchen/agent-locks")
+POLL_SECONDS = float(os.environ.get("AQ_LOCK_POLL_SECONDS", "5"))
+
+
+def die(message, code=2):
+    sys.stderr.write("aq-gpu-lock: %s\n" % message)
+    sys.exit(code)
+
+
+def gpu_list(text):
+    try:
+        gpus = sorted(set(int(x) for x in text.replace(" ", "").split(",") if x != ""))
+    except ValueError:
+        die("--gpus must be comma-separated GPU indices")
+    if not gpus:
+        die("--gpus needs at least one GPU")
+    return gpus
+
+
+def slug(text):
+    return "".join(c if c.isalnum() or c in "._" else "-" for c in text)[:60]
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def read_ticket(path):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def tickets(queue):
+    out = []
+    for name in sorted(os.listdir(queue)):
+        if name.endswith(".ticket"):
+            data = read_ticket(os.path.join(queue, name))
+            out.append((name, data))
+    return out
+
+
+def purge(queue, timeout_hours, now=None):
+    """Remove tickets whose process is gone or that are older than the timeout; return the live ones, oldest first."""
+    now = time.time() if now is None else now
+    live = []
+    for name, data in tickets(queue):
+        path = os.path.join(queue, name)
+        if data is None or not alive(int(data.get("pid", 0))) or now - float(data.get("started", now)) > timeout_hours * 3600:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            continue
+        live.append((name, data))
+    return live
+
+
+def try_lock(directory, gpus):
+    """flock every GPU in ascending order without waiting; all of them or none."""
+    held = []
+    for gpu in gpus:
+        fd = os.open(os.path.join(directory, "gpu%d.lock" % gpu), os.O_RDWR | os.O_CREAT, 0o666)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (IOError, OSError):
+            os.close(fd)
+            for other in held:
+                os.close(other[1])
+            return None
+        held.append((gpu, fd))
+    return held
+
+
+def cmd_run(args):
+    gpus = gpu_list(args.gpus)
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not command:
+        die("run needs a command after --")
+    queue = os.path.join(args.dir, "queue")
+    os.makedirs(queue, exist_ok=True)
+    now = time.time()
+    ticket = {"repo": args.repo, "issue": args.issue, "job": args.job, "pid": os.getpid(), "gpus": gpus, "started": now,
+              "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))}
+    name = "%s-%06d-%s-%s-%s.ticket" % (time.strftime("%Y%m%dT%H%M%S", time.gmtime(now)), int((now % 1) * 1e6),
+                                         slug(args.repo), args.issue, slug(args.job))
+    path = os.path.join(queue, name)
+    with open(path + ".tmp", "w") as fh:
+        json.dump(ticket, fh)
+    os.rename(path + ".tmp", path)
+    held = None
+    child = None
+
+    def finish(signum=None, frame=None):
+        if child is not None and child.poll() is None:
+            child.terminate()
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        if signum is not None:
+            sys.exit(128 + signum)
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, finish)
+    try:
+        announced = False
+        while True:
+            live = purge(queue, args.timeout_hours)
+            ahead = [d for n, d in live if n < name and set(d.get("gpus", [])) & set(gpus)]
+            if not ahead:
+                held = try_lock(args.dir, gpus)
+                if held:
+                    break
+            if not announced:
+                sys.stderr.write("aq-gpu-lock: waiting for GPUs %s (%d ticket(s) ahead)\n" % (",".join(map(str, gpus)), len(ahead)))
+                announced = True
+            time.sleep(POLL_SECONDS)
+        holder = dict(ticket, acquired_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        for gpu, fd in held:
+            os.ftruncate(fd, 0)
+            os.write(fd, json.dumps(holder).encode())
+        sys.stderr.write("aq-gpu-lock: holding GPUs %s\n" % ",".join(map(str, gpus)))
+        child = subprocess.Popen(command, close_fds=True)
+        code = child.wait()
+        return code
+    finally:
+        finish()
+        for gpu, fd in held or []:
+            try:
+                os.ftruncate(fd, 0)
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def status(directory, timeout_hours=12.0):
+    queue = os.path.join(directory, "queue")
+    holders, waiting = {}, []
+    if os.path.isdir(directory):
+        for name in sorted(os.listdir(directory)):
+            if name.startswith("gpu") and name.endswith(".lock"):
+                gpu = int(name[3:-5])
+                fd = os.open(os.path.join(directory, name), os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except (IOError, OSError):
+                    try:
+                        holders[gpu] = json.loads(os.pread(fd, 4096, 0).decode() or "{}")
+                    except ValueError:
+                        holders[gpu] = {}
+                finally:
+                    os.close(fd)
+    if os.path.isdir(queue):
+        waiting = [d for n, d in purge(queue, timeout_hours)]
+    return {"held": holders, "queue": waiting}
+
+
+def cmd_status(args):
+    state = status(args.dir)
+    if args.json:
+        print(json.dumps(state, sort_keys=True))
+        return 0
+    if not state["held"]:
+        print("no GPU is locked")
+    for gpu, h in sorted(state["held"].items()):
+        print("gpu%d held by %s#%s job %s (pid %s, since %s)" % (gpu, h.get("repo"), h.get("issue"), h.get("job"), h.get("pid"),
+                                                                 h.get("acquired_at")))
+    for i, t in enumerate(state["queue"]):
+        print("queue %d: %s#%s job %s wants GPUs %s (pid %s)" % (i + 1, t.get("repo"), t.get("issue"), t.get("job"),
+                                                                 ",".join(map(str, t.get("gpus", []))), t.get("pid")))
+    return 0
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="aq-gpu-lock")
+    parser.add_argument("--dir", default=DEFAULT_DIR)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    run = sub.add_parser("run")
+    run.add_argument("--gpus", required=True)
+    run.add_argument("--repo", required=True)
+    run.add_argument("--issue", required=True)
+    run.add_argument("--job", required=True)
+    run.add_argument("--timeout-hours", type=float, default=12.0)
+    run.add_argument("command", nargs=argparse.REMAINDER)
+    st = sub.add_parser("status")
+    st.add_argument("--json", action="store_true")
+    sub.add_parser("sha256")
+    args = parser.parse_args(argv)
+    if args.cmd == "sha256":
+        with open(os.path.abspath(__file__), "rb") as fh:
+            print(hashlib.sha256(fh.read()).hexdigest())
+        return 0
+    if args.cmd == "status":
+        return cmd_status(args)
+    return cmd_run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

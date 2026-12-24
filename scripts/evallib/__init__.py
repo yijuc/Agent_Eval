@@ -1,1 +1,1 @@
-"""Library behind scripts/quant_cli.py."""
+"""Library behind scripts/eval_cli.py."""
